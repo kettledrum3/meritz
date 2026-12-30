@@ -1753,9 +1753,19 @@ def get_holdings_from_db(symbol, market, strategy_name):
 # 미국 정규장 개장 기준 일별 환율(USD/KRW) 관리 함수
 # ==========================================
 
+def _normalize_trade_date(trade_date: str) -> str:
+    """거래일 문자열을 'YYYY-MM-DD' 형식으로 통일 (예: '20261013' -> '2026-10-13')"""
+    s = str(trade_date or "").strip()
+    digits = s.replace("-", "").replace(".", "").replace("/", "")
+    if len(digits) >= 8 and digits[:8].isdigit():
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    return s
+
+
 def save_exchange_rate_db(trade_date: str, recorded_at: str, rate: float, base_rate: float, diff: float, pct: float, source: str = "MERITZ") -> bool:
     """미국 정규장 개장 기준 일별 환율 저장 (이미 존재할 경우 덮어쓰기/업데이트)"""
     try:
+        norm_date = _normalize_trade_date(trade_date)
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("""
@@ -1768,7 +1778,7 @@ def save_exchange_rate_db(trade_date: str, recorded_at: str, rate: float, base_r
                 diff=excluded.diff,
                 pct=excluded.pct,
                 source=excluded.source
-        """, (trade_date, recorded_at, rate, base_rate, diff, pct, source))
+        """, (norm_date, recorded_at, rate, base_rate, diff, pct, source))
         conn.commit()
         conn.close()
         return True
@@ -1779,18 +1789,22 @@ def save_exchange_rate_db(trade_date: str, recorded_at: str, rate: float, base_r
 def get_exchange_rate_by_date_db(trade_date: str) -> dict:
     """특정 미국 거래일의 환율 정보 조회"""
     try:
+        norm_date = _normalize_trade_date(trade_date)
+        compact_date = norm_date.replace("-", "")
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("""
             SELECT trade_date, recorded_at, rate, base_rate, diff, pct, source
             FROM exchange_rates
-            WHERE trade_date = ?
-        """, (trade_date,))
+            WHERE REPLACE(trade_date, '-', '') = ?
+            ORDER BY recorded_at DESC
+            LIMIT 1
+        """, (compact_date,))
         row = cursor.fetchone()
         conn.close()
         if row:
             return {
-                "trade_date": row[0],
+                "trade_date": _normalize_trade_date(row[0]),
                 "recorded_at": row[1],
                 "rate": float(row[2]),
                 "base_rate": float(row[3]),
@@ -1806,20 +1820,21 @@ def get_exchange_rate_by_date_db(trade_date: str) -> dict:
 def get_previous_exchange_rate_db(trade_date: str) -> dict:
     """특정 미국 거래일 이전의 가장 최근 개장 환율 레코드 조회 (전일 환율 기준용)"""
     try:
+        compact_date = _normalize_trade_date(trade_date).replace("-", "")
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("""
             SELECT trade_date, recorded_at, rate, base_rate, diff, pct, source
             FROM exchange_rates
-            WHERE trade_date < ?
-            ORDER BY trade_date DESC
+            WHERE REPLACE(trade_date, '-', '') < ?
+            ORDER BY REPLACE(trade_date, '-', '') DESC, recorded_at DESC
             LIMIT 1
-        """, (trade_date,))
+        """, (compact_date,))
         row = cursor.fetchone()
         conn.close()
         if row:
             return {
-                "trade_date": row[0],
+                "trade_date": _normalize_trade_date(row[0]),
                 "recorded_at": row[1],
                 "rate": float(row[2]),
                 "base_rate": float(row[3]),
@@ -1840,14 +1855,14 @@ def get_latest_exchange_rate_db() -> dict:
         cursor.execute("""
             SELECT trade_date, recorded_at, rate, base_rate, diff, pct, source
             FROM exchange_rates
-            ORDER BY trade_date DESC
+            ORDER BY REPLACE(trade_date, '-', '') DESC, recorded_at DESC
             LIMIT 1
         """)
         row = cursor.fetchone()
         conn.close()
         if row:
             return {
-                "trade_date": row[0],
+                "trade_date": _normalize_trade_date(row[0]),
                 "recorded_at": row[1],
                 "rate": float(row[2]),
                 "base_rate": float(row[3]),
@@ -1861,31 +1876,37 @@ def get_latest_exchange_rate_db() -> dict:
         return None
 
 def get_exchange_rate_history_db(days: int = 60) -> list:
-    """최근 n일간의 미국 개장 환율 이력 조회 (날짜 오름차순)"""
+    """최근 n일간의 미국 개장 환율 이력 조회 (YYYY-MM-DD 정규화·중복 제거·날짜 오름차순)"""
     try:
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("""
             SELECT trade_date, recorded_at, rate, base_rate, diff, pct, source
             FROM exchange_rates
-            ORDER BY trade_date DESC
+            ORDER BY REPLACE(trade_date, '-', '') DESC, recorded_at DESC
             LIMIT ?
-        """, (days,))
+        """, (days * 2,))
         rows = cursor.fetchall()
         conn.close()
-        
-        result = []
-        for row in reversed(rows):
-            result.append({
-                "trade_date": row[0],
-                "recorded_at": row[1],
-                "rate": float(row[2]),
-                "base_rate": float(row[3]),
-                "diff": float(row[4]),
-                "pct": float(row[5]),
-                "source": row[6]
-            })
-        return result
+
+        # 같은 날짜에 'YYYYMMDD'와 'YYYY-MM-DD'가 혼재된 경우 가장 최신 recorded_at 1건만 유지
+        dedup_by_date = {}
+        for row in rows:
+            norm_date = _normalize_trade_date(row[0])
+            if norm_date not in dedup_by_date:
+                dedup_by_date[norm_date] = {
+                    "trade_date": norm_date,
+                    "recorded_at": row[1],
+                    "rate": float(row[2]),
+                    "base_rate": float(row[3]),
+                    "diff": float(row[4]),
+                    "pct": float(row[5]),
+                    "source": row[6]
+                }
+            if len(dedup_by_date) >= days:
+                break
+
+        return [dedup_by_date[d] for d in sorted(dedup_by_date.keys())]
     except Exception as e:
         logger.error(f"Error fetching exchange rate history from DB: {e}")
         return []

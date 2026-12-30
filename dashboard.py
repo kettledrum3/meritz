@@ -1956,11 +1956,12 @@ def render_exchange_rate_expander(market_code: str = "US", key_suffix: str = "")
             history = get_exchange_rate_history_db(days=60)
             if history:
                 df_ex = pd.DataFrame(history)
-                df_ex['trade_date_dt'] = pd.to_datetime(df_ex['trade_date'])
-                df_ex = df_ex.sort_values('trade_date_dt')
+                df_ex['trade_date_dt'] = pd.to_datetime(df_ex['trade_date'], format='mixed')
+                df_ex['trade_date'] = df_ex['trade_date_dt'].dt.strftime('%Y-%m-%d')
+                df_ex = df_ex.sort_values(['trade_date_dt', 'recorded_at']).drop_duplicates(subset=['trade_date'], keep='last')
 
                 # 상단 최신 요약
-                latest = history[-1]
+                latest = df_ex.iloc[-1].to_dict()
                 rec_time_str = latest.get("recorded_at", "")
                 hhmm = rec_time_str[11:16] if len(rec_time_str) >= 16 else ""
                 time_disp = f" ({hhmm} KST)" if hhmm else ""
