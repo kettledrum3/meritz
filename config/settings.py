@@ -61,6 +61,14 @@ class Settings:
     FX_TARGET_CURRENCY: str = os.getenv("FX_TARGET_CURRENCY", "USD")
     FX_BUFFER_USD: float = float(os.getenv("FX_BUFFER_USD", "100.0"))
 
+    # Super365 CORE 플랜 환율 우대 정책 (2027-01-02 적용)
+    # 월 USD 환전금액 500만원 이하: 99% 우대 / 500만원 초과: 90% 우대
+    FX_PLAN_NAME: str = os.getenv("FX_PLAN_NAME", "CORE")
+    FX_PREF_LIMIT_KRW: float = float(os.getenv("FX_PREF_LIMIT_KRW", "5000000"))
+    FX_PREF_RATE_UNDER_LIMIT: float = float(os.getenv("FX_PREF_RATE_UNDER_LIMIT", "99.0"))
+    FX_PREF_RATE_OVER_LIMIT: float = float(os.getenv("FX_PREF_RATE_OVER_LIMIT", "90.0"))
+    FX_BASE_SPREAD_KRW: float = float(os.getenv("FX_BASE_SPREAD_KRW", "13.34"))
+
 # 디렉터리 자동 생성 보장
 Settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
 Settings.LOGS_DIR.mkdir(parents=True, exist_ok=True)

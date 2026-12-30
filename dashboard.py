@@ -728,7 +728,7 @@ with st.sidebar:
 
         st.divider() # 행 구분선
 
-        # 3행: 환전 모드 (메리츠 100% 우대 이벤트 연계)
+        # 3행: 환전 모드 (Super365 CORE 플랜 월 500만원 99% / 초과 90% 우대 연계)
         r3_col1, r3_col2 = st.columns([1.1, 0.9])
         with r3_col1:
             current_fx_mode = get_config("FX_MODE", "AUTO" if getattr(settings, "FX_AUTO_EXCHANGE", True) else "MANUAL")
@@ -741,11 +741,22 @@ with st.sidebar:
                 settings.FX_AUTO_EXCHANGE = (active_fx_mode == "AUTO")
                 st.toast(f"환전 모드 변경됨: {active_fx_display}", icon="💱")
         with r3_col2:
+            try:
+                sb_tier = forex_manager.get_monthly_fx_tier_status("USD")
+                sb_rate = sb_tier["current_tier_rate"]
+                sb_used_man = sb_tier["monthly_used_krw"] / 10000.0
+                sb_limit_man = sb_tier["monthly_limit_krw"] / 10000.0
+                sb_over = sb_tier["is_over_limit"]
+            except Exception:
+                sb_rate, sb_used_man, sb_limit_man, sb_over = 99.0, 0.0, 500.0, False
+            badge_bg = "#fff4e5" if sb_over else "#f0f7ff"
+            badge_bd = "#ffcc80" if sb_over else "#cce3f5"
+            badge_fg = "#e65100" if sb_over else "#1976d2"
             st.markdown(
-                """
-                <div style='margin-top: 1.35rem; padding: 6px 8px; background-color: #f0f7ff; border: 1px solid #cce3f5; border-radius: 6px;'>
-                    <span style='color: #1976d2; font-weight: bold; font-size: 0.78rem;'>🎉 환율우대 100%</span><br>
-                    <span style='color: #666; font-size: 0.70rem;'>스프레드 0원 (이벤트)</span>
+                f"""
+                <div style='margin-top: 1.35rem; padding: 6px 8px; background-color: {badge_bg}; border: 1px solid {badge_bd}; border-radius: 6px;'>
+                    <span style='color: {badge_fg}; font-weight: bold; font-size: 0.76rem;'>💎 CORE 우대 {sb_rate:.0f}%</span><br>
+                    <span style='color: #555; font-size: 0.68rem;'>월 {sb_used_man:,.0f}만 / {sb_limit_man:,.0f}만</span>
                 </div>
                 """,
                 unsafe_allow_html=True
@@ -1307,7 +1318,7 @@ def fetch_meritz_account_data(force=False):
     val_data = {}
     hld_data = []
     try:
-        from meritz import client, load_catalog
+        from meritz import client, load_catalog, paginate
         cat, c = load_catalog(), client()
 
         val_api = cat.get("valuation")
@@ -1320,11 +1331,15 @@ def fetch_meritz_account_data(force=False):
 
         hld_api = cat.get("holdings")
         if hld_api:
-            res_hld = c.call(hld_api, {})
-            if res_hld.get("ok"):
-                body = res_hld.get("body", {})
-                if isinstance(body, dict):
-                    hld_data = body.get("data", [])
+            try:
+                res_hld = paginate(c, hld_api, {}, max_pages=10)
+                hld_data = res_hld.get("rows", [])
+            except Exception:
+                res_hld = c.call(hld_api, {})
+                if res_hld.get("ok"):
+                    body = res_hld.get("body", {})
+                    if isinstance(body, dict):
+                        hld_data = body.get("data", [])
     except Exception as e:
         if "서비스 가능시간이 아닙니다" in str(e):
             logger.warning("⚠️ 메리츠 일일 점검 시간 (23:50 ~ 00:20)으로 인해 잔고 조회가 대기 상태입니다.")
@@ -1989,60 +2004,102 @@ def render_exchange_rate_expander(market_code: str = "US", key_suffix: str = "")
             st.caption(f"환율 추이를 불러올 수 없습니다: {e}")
 
 def render_forex_tab():
-    """메리츠 실시간 외환 환전 및 관리 탭 - 환전 DCA/CA 전략 및 시장 지표(DXY, 3개월 평균) 연동"""
+    """메리츠 실시간 외환 환전 및 관리 탭 - Super365 CORE 플랜 월간 우대한도(500만원 99% / 초과 90%) 및 DCA 전략 연동"""
     st.subheader("💱 메리츠 외환 및 실시간 환전 관리 (Forex Management)")
 
-    # [이벤트 배너]
-    st.markdown("""
-    <div style="background: linear-gradient(90deg, #1e3c72 0%, #2a5298 100%); padding: 14px 18px; border-radius: 8px; color: white; margin-bottom: 1.2rem;">
-        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-            <div>
-                <span style="font-size: 1.15rem; font-weight: 700;">🎉 메리츠증권 외환 환전 수수료 100% 우대 이벤트 진행 중</span><br>
-                <span style="font-size: 0.88rem; opacity: 0.9;">기본 스프레드(13.34원/USD) 100% 면제 ➔ <b>스프레드 0.00원 (No Spread)</b>으로 최적의 환율로 실시간 환전합니다.</span>
-            </div>
-            <div style="background-color: rgba(255,255,255,0.22); padding: 6px 12px; border-radius: 6px; font-weight: bold; font-size: 0.95rem; text-align: center;">
-                환율 우대<br><span style="font-size: 1.25rem; color: #ffe600;">100% (No Spread)</span>
-            </div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    st.info("🕒 **USD 실시간 환전 가능 시간**: 영업일 **09:00 ~ 다음 날 02:00** (단, 시스템 점검시간 **23:50 ~ 00:20**은 환전 불가)")
-
-    # 1. 실시간 고시환율 & 주요 시장 지표 (USD/KRW, DXY, 3개월 평균)
-    # 세션 상태 기반 환율 데이터 관리
+    # 1. 실시간 고시환율 & 주요 시장 지표 (USD/KRW, DXY, 3개월 평균) + 월간 CORE 한도 현황
     def fetch_latest_rates(force: bool = False):
         if force or "fx_rates_summary" not in st.session_state:
-            with st.spinner("메리츠 실시간 환율을 조회 중입니다..."):
+            with st.spinner("메리츠 실시간 환율 및 당월 환전 누적액을 조회 중입니다..."):
                 try:
+                    if force:
+                        forex_manager.get_monthly_fx_tier_status("USD", force_refresh=True)
                     summary = forex_manager.get_rates_summary("USD")
                     st.session_state.fx_rates_summary = summary
                 except Exception as e:
                     logger.error(f"[FX Tab] 실시간 환율 종합 조회 오류: {e}")
                     if "fx_rates_summary" not in st.session_state:
+                        fallback_tier = forex_manager.get_monthly_fx_tier_status("USD")
+                        fb_dcrt = fallback_tier["current_tier_rate"]
+                        fb_spread = round(settings.FX_BASE_SPREAD_KRW * (1.0 - fb_dcrt / 100.0), 4)
                         st.session_state.fx_rates_summary = {
                             "crcd": "USD",
                             "stnd_rate": 1335.0,
                             "deal_stnd_rate": 1335.0,
                             "buy_rate": 1335.0,
                             "sell_rate": 1335.0,
-                            "spread": 0.0,
-                            "dcrt": 100.0,
+                            "spread": fb_spread,
+                            "base_spread": settings.FX_BASE_SPREAD_KRW,
+                            "dcrt": fb_dcrt,
                             "exrt_stnd_time": datetime.now().strftime("%Y%m%d%H%M%S"),
+                            "monthly_tier": fallback_tier,
                             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         }
 
     # 초기 로드
     fetch_latest_rates(force=False)
 
+    fx_summary = st.session_state.get("fx_rates_summary", {})
+    monthly_tier = fx_summary.get("monthly_tier") or forex_manager.get_monthly_fx_tier_status("USD")
+    tier_is_over = bool(monthly_tier.get("is_over_limit", False))
+    tier_rate = float(monthly_tier.get("current_tier_rate", settings.FX_PREF_RATE_UNDER_LIMIT))
+    tier_used_krw = float(monthly_tier.get("monthly_used_krw", 0.0))
+    tier_limit_krw = float(monthly_tier.get("monthly_limit_krw", settings.FX_PREF_LIMIT_KRW))
+    tier_rem_krw = float(monthly_tier.get("remaining_krw", max(0.0, tier_limit_krw - tier_used_krw)))
+    tier_pct = float(monthly_tier.get("usage_pct", 0.0))
+    tier_ym = monthly_tier.get("year_month", datetime.now().strftime("%Y-%m"))
+    tier_tx_cnt = int(monthly_tier.get("tx_count", 0))
+    tier_src = monthly_tier.get("source", "LOCAL_DB")
+
+    # [Super365 CORE 플랜 환율 우대 정책 배너 (2027-01-02 적용)]
+    banner_grad = (
+        "linear-gradient(90deg, #8e3b00 0%, #d35400 100%)"
+        if tier_is_over else
+        "linear-gradient(90deg, #1e3c72 0%, #2a5298 100%)"
+    )
+    tier_badge_color = "#ffd54f" if tier_is_over else "#80ffb4"
+    tier_status_label = "500만원 초과 (90% 구간)" if tier_is_over else "500만원 이하 (99% 구간)"
+    st.markdown(f"""
+    <div style="background: {banner_grad}; padding: 14px 18px; border-radius: 8px; color: white; margin-bottom: 1.0rem;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+            <div>
+                <span style="font-size: 1.12rem; font-weight: 700;">💎 메리츠 Super365 CORE 플랜 USD 환율 우대 정책 (2027.01.02~)</span><br>
+                <span style="font-size: 0.86rem; opacity: 0.92;">월 USD 환전금액 <b>500만원 이하 99% 우대</b> · <b>500만원 초과 시 90% 우대</b> 적용 (국내수수료 0.004%/0.009% · 미국 0.01%/0.07%)</span>
+            </div>
+            <div style="background-color: rgba(255,255,255,0.18); padding: 6px 14px; border-radius: 6px; font-weight: bold; font-size: 0.9rem; text-align: center;">
+                현재 적용 우대율<br><span style="font-size: 1.25rem; color: {tier_badge_color};">{tier_rate:.0f}% ({tier_status_label})</span>
+            </div>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # 당월 USD 환전 누적 한도(500만원) 추적 카드
+    with st.container(border=True):
+        c_t1, c_t2, c_t3, c_t4 = st.columns(4)
+        c_t1.metric(f"📅 {tier_ym} 누적 USD 환전액", f"₩{int(tier_used_krw):,}원", f"{tier_tx_cnt}건 ({tier_src})")
+        c_t2.metric("🎯 99% 우대 잔여 한도", f"₩{int(tier_rem_krw):,}원", f"한도 ₩{int(tier_limit_krw):,}원 중 {tier_pct:.1f}% 사용")
+        c_t3.metric("🏷️ 현재 적용 우대율", f"{tier_rate:.0f}%", "초과 구간 (90%)" if tier_is_over else "기본 구간 (99%)", delta_color="inverse" if tier_is_over else "normal")
+        base_sp = float(fx_summary.get("base_spread", settings.FX_BASE_SPREAD_KRW))
+        cur_sp_est = base_sp * (1.0 - tier_rate / 100.0)
+        c_t4.metric("💸 예상 USD 스프레드", f"₩{cur_sp_est:.2f} / $", f"기본 ₩{base_sp:.2f} 기준")
+        st.progress(min(tier_pct / 100.0, 1.0))
+        if tier_is_over:
+            st.warning(f"⚠️ 당월 USD 누적 환전금액이 **500만원을 초과**하여 현재 **90% 우대율(스프레드 약 ₩{cur_sp_est:.2f}/$)**이 적용됩니다. 다음 달 1일에 99% 우대 한도(500만원)가 초기화됩니다.")
+
+    st.info(
+        "🕒 **USD 실시간 환전 가능 시간**: 영업일 **09:00 ~ 다음 날 02:00** (단, 시스템 점검시간 **23:50 ~ 00:20**은 환전 불가)\n\n"
+        "⚠️ **메리츠 Open API 환전 유의사항 (공식 정책)**: 조회환율과 처리 시점 시장환율 차이가 **±0.3 이상**이면 환전이 거절되며, "
+        "투자 목적이 아닌 **환차익 목적의 반복 환전**은 **반대 방향 5분 제한** 및 모니터링(1회 안내 → 2회 1주 정지 → 3회 영구 정지) 대상입니다."
+    )
+
     # 상단 환율 헤더 & 실시간 환율 조회 버튼
     col_hdr_title, col_hdr_btn = st.columns([3, 1])
     with col_hdr_title:
         st.markdown("#### 📊 실시간 환율 및 주요 시장 지표 (USD / KRW)")
     with col_hdr_btn:
-        if st.button("🔄 실시간 환율 조회", key="btn_refresh_fx_rates", help="메리츠 OpenAPI로부터 최신 기준환율, 매수환율, 매도환율을 즉시 조회합니다.", width='stretch'):
+        if st.button("🔄 실시간 환율 조회", key="btn_refresh_fx_rates", help="메리츠 OpenAPI로부터 최신 기준환율, 매수환율, 매도환율 및 당월 환전 누적액을 즉시 조회합니다.", width='stretch'):
             fetch_latest_rates(force=True)
-            st.toast("✅ 메리츠 실시간 환율이 최신 상태로 갱신되었습니다!", icon="💱")
+            st.toast("✅ 메리츠 실시간 환율 및 월간 한도가 갱신되었습니다!", icon="💱")
 
     fx_summary = st.session_state.get("fx_rates_summary", {})
     stnd_rate = float(fx_summary.get("stnd_rate", 1335.0))
@@ -2051,7 +2108,7 @@ def render_forex_tab():
     buy_rate = float(fx_summary.get("buy_rate", stnd_rate))
     sell_rate = float(fx_summary.get("sell_rate", stnd_rate))
     spread_val = float(fx_summary.get("spread", 0.0))
-    dcrt_val = float(fx_summary.get("dcrt", 100.0))
+    dcrt_val = float(fx_summary.get("dcrt", tier_rate))
     exrt_time = fx_summary.get("exrt_stnd_time", "")
     updated_at = fx_summary.get("timestamp", "")
 
@@ -2205,6 +2262,7 @@ def render_forex_tab():
                     if krw_cash > 0 and est_krw > krw_cash:
                         st.warning(f"⚠️ 현재 보유 가용 원화(₩{int(krw_cash):,}원)를 초과하는 금액입니다.")
                     req_usd, req_krw = input_usd, 0.0
+                    manual_est_krw = float(est_krw)
                 else:
                     input_krw = st.number_input("환전할 원화 금액 (₩)", min_value=10000, value=1000000, step=10000, format="%d")
                     est_usd = (input_krw / buy_rate) if buy_rate > 0 else 0
@@ -2212,6 +2270,7 @@ def render_forex_tab():
                     if krw_cash > 0 and input_krw > krw_cash:
                         st.warning(f"⚠️ 현재 보유 가용 원화(₩{int(krw_cash):,}원)를 초과하는 금액이 입력되었습니다.")
                     req_usd, req_krw = 0.0, float(input_krw)
+                    manual_est_krw = float(input_krw)
             else:
                 default_sell_val = min(float(usd_cash), 100.0) if usd_cash >= 1.0 else (usd_cash if usd_cash > 0 else 1.0)
                 input_usd_sell = st.number_input(
@@ -2226,8 +2285,28 @@ def render_forex_tab():
                 if usd_cash > 0 and input_usd_sell > usd_cash:
                     st.warning(f"⚠️ 현재 보유 외화 예수금(${usd_cash:,.2f})보다 큰 금액이 입력되었습니다.")
                 req_usd, req_krw = input_usd_sell, 0.0
+                manual_est_krw = float(est_krw_sell)
 
-        st.caption("※ 실시간 환전 가능 시간: 영업일 09:00 ~ 다음 날 02:00 (전산 점검시간 23:50 ~ 00:20 제외). 실거래 시 메리츠 100% 우대 스프레드가 적용되어 고시된 적용환율 그대로 환전됩니다.")
+            # Super365 CORE 플랜 구간별 예상 우대율/비용 및 월 500만원 한도 초과 사전 경고
+            manual_cost = forex_manager.estimate_exchange_cost(
+                est_krw=manual_est_krw,
+                stnd_rate=active_rate if active_rate > 0 else stnd_rate,
+                base_spread=fx_summary.get("base_spread"),
+                monthly_status=monthly_tier,
+                symbol="USD"
+            )
+            st.caption(
+                f"💎 **CORE 플랜 예상 환전 비용**: 적용 우대율 **{manual_cost['blended_pref_rate']:.1f}%** "
+                f"(예상 스프레드 ₩{manual_cost['est_spread_per_usd']:.2f}/$, 총 비용 약 **₩{int(manual_cost['est_fee_krw']):,}원**) | "
+                f"실행 후 당월 누적: **₩{int(manual_cost['projected_monthly_krw']):,}원**"
+            )
+            if manual_cost["will_exceed_limit"]:
+                st.warning(
+                    f"⚠️ **월 500만원(99% 우대) 한도 초과 주의**: 이번 환전 시 초과분 **₩{int(manual_cost['over_limit_krw']):,}원**에 대해 "
+                    f"환율 우대율이 **99% → 90%**로 하향 적용됩니다."
+                )
+
+        st.caption("※ 실시간 환전 가능 시간: 영업일 09:00 ~ 다음 날 02:00 (전산 점검시간 23:50 ~ 00:20 제외). 실거래 시 Super365 CORE 플랜 기준(월 500만원 이하 99% / 초과 90% 우대) 적용환율로 환전됩니다.")
 
         col_exec1, col_exec2 = st.columns([1, 2])
         with col_exec1:
@@ -2273,6 +2352,11 @@ def render_forex_tab():
 
         with col_dca_cfg1:
             dca_active = st.toggle("외환 분할 자동매매 가동 (ACTIVE)", value=bool(dca_state.get("is_active", False)))
+            pause_on_pref_limit = st.toggle(
+                "월 500만원(99% 우대) 한도 초과 시 신규 분할매수 자동 일시정지",
+                value=bool(dca_state.get("pause_on_pref_limit", True)),
+                help="Super365 CORE 플랜의 월 500만원(99% 우대) 한도를 초과하면 90% 우대 구간 진입을 방지하기 위해 신규 DCA 매수를 자동 보류합니다(익절 매도는 정상 수행)."
+            )
             st.caption("ℹ️ 스케줄러가 메리츠 실시간 환전 시간(영업일 09:00 ~ 익일 02:00, 점검시간 23:50~00:20 제외) 동안 10분마다 환율 조건을 감시하여 자동 환전 매수/익절을 수행합니다.")
 
             entry_opts = ["3개월 평균 환율 이하 진입 (3M_AVG)", "달러인덱스(DXY) 기준치 이하 진입 (DXY_BELOW)", "지정 목표 환율 이하 진입 (MANUAL_TARGET)"]
@@ -2312,6 +2396,7 @@ def render_forex_tab():
         with col_save_dca1:
             if st.button("💾 외환 DCA 전략 설정 저장", type="primary", width='stretch'):
                 dca_state["is_active"] = dca_active
+                dca_state["pause_on_pref_limit"] = pause_on_pref_limit
                 dca_state["currency"] = "USD"
                 dca_state["entry_condition_type"] = sel_entry_type
                 dca_state["target_benchmark_val"] = dxy_target

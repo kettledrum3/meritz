@@ -188,6 +188,14 @@ def _declared_length(p: dict) -> int:
     return int(raw) if raw.isdigit() else 0
 
 
+# "쉼표(,)로 이어" 넣는 칸(예: 관심종목 시세 iscd)은 명세 길이가 값 하나의 길이다.
+_JOINED = re.compile(r"쉼표\s*(?:\(,\))?\s*로\s*이어")
+
+
+def _is_joined_param(p: dict) -> bool:
+    return bool(_JOINED.search(p.get("description") or ""))
+
+
 def mac_address() -> str:
     """게이트웨이 필수 헤더. 없으면 IGW50024 로 거절된다."""
     n = uuid.getnode()
@@ -401,7 +409,16 @@ class ApiClient:
                     f"엉뚱한 기간(또는 빈 목록)을 정상 코드와 함께 돌려줍니다.")
                 continue
             limit = _declared_length(p)
-            if limit and len(text) > limit:
+            if not limit:
+                continue
+            if _is_joined_param(p):
+                for item in text.split(","):
+                    if len(item.strip()) > limit:
+                        problems.append(
+                            f"{name} ({ko}) 의 값 {item.strip()!r} 이 명세 길이 "
+                            f"{limit}자를 넘었습니다({len(item.strip())}자)")
+                continue
+            if len(text) > limit:
                 problems.append(
                     f"{name} ({ko}) 이 명세 길이 {limit}자를 넘었습니다"
                     f"({len(text)}자): {value!r}")
@@ -663,23 +680,62 @@ class ApiClient:
         return out
 
 
-# 연속조회가 **실제로 동작하는 것이 확인된** API.
-#
-# 카탈로그에서 tr_cont/tr_cont_key 를 선언한 API 는 13건이지만, 이어서 조회하면
-# 실제로 다음 구간이 오는 것은 아래 6건뿐이다. 나머지에 순회를 걸면
-# 같은 구간을 반복하거나(무한 반복) 거짓 0건이 나온다. 그래서 화이트리스트로 둔다 —
-# 새 API 가 조용히 편승하지 못하게 하기 위해서다.
-PAGING_OK = frozenset({
+# paginate() 가 **지원하는** API. 다음 페이지가 실제로 이어지는 것을 실호출로 확인한 것만 넣는다.
+# 화이트리스트로 두는 이유는 다음 페이지를 주지 않는 API 에 순회를 걸면 같은 구간을
+# 반복하거나 거짓 0건이 나오기 때문이다 — 새 API 가 조용히 편승하지 못하게 한다.
+# 다음 페이지를 알리는 방식이 두 가지라 목록도 둘로 나눈다. 키는 둘 다 쿼리로 보낸다.
+
+# ① 계좌 계열 6건 — rsp_cd "5762" 가 "다음 페이지 있음" 이다.
+PAGING_BY_RSP_CD = frozenset({
     "transactions",          # 내 계좌 입출금 내역
     "orders_history",        # 국내 주문내역
     "ovs_orders_history",    # 해외 주문체결내역
     "ref_ovs_exchanges",     # 해외 거래소 목록
-    "holdings",              # 국내 보유종목 (30건씩, 키를 쿼리로 보낸다)
-    "ovs_holdings",          # 해외 보유종목 (30건씩, 키를 쿼리로 보낸다)
+    "holdings",              # 국내 보유종목 (30건씩)
+    "ovs_holdings",          # 해외 보유종목 (30건씩)
 })
 
-# 다음 페이지가 있다는 신호
+# ② 시세 계열 30건 — 성공 코드는 "0000" 그대로이고 응답 본문의 tr_cont "1" 이
+#    "다음 페이지 있음" 이다. 마지막 페이지가 꽉 차 있으면 한 번 더 호출해 0건과
+#    tr_cont "0" 을 받고 끝난다. 국내 분봉·체결추이(분)를 분 미만 간격으로 받으면 페이지
+#    경계의 같은 시각 봉이 한 번 더 올 수 있다 — 이어 붙이기만 하므로 중복 제거는
+#    부르는 쪽이 한다.
+PAGING_BY_TR_CONT = frozenset({
+    # 국내 캔들·체결추이
+    "market_candles_days", "market_candles_minutes", "market_index_candles_days",
+    "market_trades_ticks", "market_trades_minutes",
+    # 국내 투자자 순위
+    "market_investors_rankings_foreign", "market_investors_rankings_foreign_firms",
+    "market_investors_rankings_institutions", "market_investors_rankings_period",
+    # 국내 순위
+    "market_rankings_expected_price_change", "market_rankings_market_cap_weight",
+    "market_rankings_near_high_low", "market_rankings_new_high_low",
+    "market_rankings_orderbook_volume", "market_rankings_price_change",
+    "market_rankings_trade_strength", "market_rankings_block_trade_count",
+    # 국내 VI 발동 종목
+    "market_vi_stocks",
+    # 해외 캔들·체결추이
+    "ovs_market_candles_days", "ovs_market_candles_minutes",
+    "ovs_market_index_candles_minutes",
+    "ovs_market_trades_ticks", "ovs_market_trades_minutes",
+    # 해외 순위·조건검색
+    "ovs_market_rankings_indicators", "ovs_market_rankings_near_high_low",
+    "ovs_market_rankings_price_change", "ovs_market_rankings_trade_value",
+    "ovs_market_rankings_volume", "ovs_market_rankings_volume_surge",
+    "ovs_market_screener",
+})
+
+PAGING_OK = PAGING_BY_RSP_CD | PAGING_BY_TR_CONT
+
+# 계좌 계열에서 다음 페이지가 있다는 신호
 PAGE_MORE = "5762"
+
+
+def _has_more(key: str, body: dict) -> bool:
+    """이 응답 뒤에 다음 페이지가 있는가. 신호는 API 계열마다 다르다."""
+    if key in PAGING_BY_TR_CONT:
+        return str(body.get("tr_cont")) == "1"
+    return body.get("rsp_cd") == PAGE_MORE
 
 
 def paginate(client: ApiClient, api, params: dict,
@@ -692,7 +748,8 @@ def paginate(client: ApiClient, api, params: dict,
          서버가 다른 구간을 주거나 조용히 0건을 준다.
       ② 키가 **바뀌지 않으면 멈춘다.** 같은 키를 다시 보내면 같은 구간이
          영원히 돌아온다. 페이지 수 상한만으로는 100번 돌 때까지 못 알아챈다.
-      ③ 실제로 연속조회가 되는 API 인지 먼저 본다(PAGING_OK).
+      ③ 실제로 연속조회가 되는 API 인지 먼저 본다(PAGING_OK). 다음 페이지 신호는
+         계좌 계열이 rsp_cd "5762", 시세 계열이 응답 본문의 tr_cont "1" 이다.
 
     돌려주는 것 — {"ok", "rows", "pages", "truncated", "note"}.
     truncated 가 True 면 **끝까지 받지 못한 것**이다. 건수를 합계로 쓰기 전에
@@ -700,10 +757,10 @@ def paginate(client: ApiClient, api, params: dict,
     """
     if api["key"] not in PAGING_OK:
         raise MeritzError(
-            f"'{api['name']}'{josa(api['name'])} 연속조회가 동작하지 않는 API 입니다. "
-            f"명세에 tr_cont 가 있어도 다음 구간이 오지 않아 같은 구간이 반복됩니다. "
-            f"call() 로 한 번만 조회하세요. "
-            f"연속조회가 되는 것은 {' · '.join(sorted(PAGING_OK))} 입니다.",
+            f"'{api['name']}'{josa(api['name'])} paginate() 가 지원하지 않는 API 입니다. "
+            f"한 번에 끝나는 조회이거나, 명세에 tr_cont 가 있어도 다음 페이지가 이어지는 것이 "
+            f"확인되지 않은 API 입니다. call() 로 한 번만 조회하세요. "
+            f"paginate() 가 지원하는 것은 {' · '.join(sorted(PAGING_OK))} 입니다.",
             code="PAGING_UNSUPPORTED")
 
     rows: list = []
@@ -729,7 +786,7 @@ def paginate(client: ApiClient, api, params: dict,
         rows += data if isinstance(data, list) else ([data] if data else [])
         page += 1
 
-        if body.get("rsp_cd") != PAGE_MORE:
+        if not _has_more(api["key"], body):
             break
         key = body.get("tr_cont_key")            # 공백까지 원본 그대로 쓴다
         if key in (None, "") or key in seen_keys:

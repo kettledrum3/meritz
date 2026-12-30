@@ -11,6 +11,8 @@
 ## 시작
 
 - [README.md](README.md): 설치·첫 호출·예제 목록·환경변수
+- [docs/faq.md](docs/faq.md): 자주 묻는 질문 — 신청·인증·토큰·IP/MAC·클라우드·호출 한도·WebSocket 세션(WSC00110)·해외주식 주문 시간대·예약주문·예수금·시세 기준
+- [docs/errors.md](docs/errors.md): `rsp_cd` 응답 코드표와 판정 순서
 - [CATALOG.md](CATALOG.md): 카탈로그 파일이 무엇이고 어떻게 갱신하는지
 - [.env.example](.env.example): 환경변수 서식. `.env`로 복사해 쓰셔도 됩니다
 - [DISCLAIMER.md](DISCLAIMER.md): 실제 계좌에 영향을 준다는 점을 포함한 사용 전 안내
@@ -34,9 +36,17 @@
 - [meritz/core/catalog.py](meritz/core/catalog.py): API 명세 조회
 - [meritz/core/config.py](meritz/core/config.py): 환경변수 읽기
 - [meritz/core/safety.py](meritz/core/safety.py): 주문·환전 확인 절차
-- [meritz/data/catalog.json](meritz/data/catalog.json): API 명세 (REST 73건·실시간 14건)
+- [meritz/data/catalog.json](meritz/data/catalog.json): API 명세 (REST 109건·실시간 14건)
 - [openapi.json](openapi.json) · [asyncapi.json](asyncapi.json): 같은 명세의 OpenAPI 3.1 · AsyncAPI 3.0 판 — 도구에 가져다 쓰는 용도
 - [meritz/data/corrections.json](meritz/data/corrections.json): API별 응답 처리 참고자료
+
+## Strategy Studio (베타, strategy-studio/)
+
+- [strategy-studio/README.md](strategy-studio/README.md): 전략 백테스트 도구 Strategy Studio 베타 — 소스 실행 방법, 실행 옵션, 베타에 들어 있는 것과 베타 범위
+- [strategy-studio/llms.txt](strategy-studio/llms.txt): Studio·Runtime·MCP 백테스트 도구의 에이전트용 안내
+- [strategy-studio/docs/customer-readiness.md](strategy-studio/docs/customer-readiness.md): 베타 범위와 알려진 제한
+- [strategy-studio/DISCLAIMER.md](strategy-studio/DISCLAIMER.md): 백테스트 결과는 사후 계산이며 투자권유가 아니라는 점을 포함한 이용 조건
+- 별도 프로젝트입니다. 루트 `meritz/` 패키지와 `strategy-studio/meritz/` 패키지는 다른 코드이며, 각자 폴더에서 실행합니다
 
 ## 함께 보실 저장소
 
@@ -117,9 +127,10 @@
 `0760`은 재시도나 토큰 재발급으로 풀리지 않으니 반복 호출하지 마시고, 포털에서
 권한을 신청하도록 안내하십시오.
 
-**초당 호출 한도는 API마다 10건입니다.** 넘기면 HTTP 500과 함께 `rsp_cd`가
-`EGW00200`으로 옵니다. `meritz.client()`가 API별 호출 간격을 자동으로 지키므로
-반복 호출 코드에 간격을 따로 얹지 않으셔도 됩니다. 커넥션 재사용(스레드마다 세션
+**초당 호출 한도는 앱키당 20건이며 모든 REST API를 합산합니다.** 넘기면 HTTP 500과 함께 `rsp_cd`가
+`EGW00200`으로 옵니다. 하루 전체 한도는 없습니다. WebSocket은 HTS ID당 2세션, 세션당 구독 20건입니다.
+`meritz.client()`는 카탈로그의 `tps` 값으로 **API별** 호출 간격을 지킵니다. 한도는 앱키 전체 합산이므로
+여러 API를 동시에 반복 호출하거나 같은 앱키를 여러 프로세스에서 쓰면 `EGW00200`이 날 수 있습니다. 커넥션 재사용(스레드마다 세션
 하나)과 `meritz` 로거를 통한 호출 로깅도 들어 있습니다.
 
 다만 한도를 넘겨 `EGW00200`을 받으면 응답에 `retryable`만 표시하고 다시 보내지는

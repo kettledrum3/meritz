@@ -20,6 +20,7 @@
 | **2026-10-18 (일)** | **환전 조건부 분할 자동매매 (Forex DCA/CA 전략) 신설 & 스케줄러 심박/운영시간 고도화** | • 환전 DCA/CA 전략 엔진 구축 (`ForexDcaEngine` in `core/forex.py`)<br>• 지표 연동: 3개월 평균 환율(`3M_AVG`) 및 달러인덱스(`DXY`) 실시간 조회 및 캐싱<br>• 분할 매수 규칙: 직전 매수가 대비 0.5%씩 하락 시 설정 단위금액 추가 매수<br>• 분할/일괄 익절 규칙: 3단계 순차 분할 매도(`SPLIT_3`) 및 목표수익률 일괄 매도(`FULL_TARGET`)<br>• DB 영속화: `forex_strategy_state` 테이블 및 CRUD 함수 신설 (`core/database.py`)<br>• **실시간 환전 시간 반영**: 메리츠 개정 규격에 맞추어 **영업일 09:00 ~ 익일 02:00** (점검시간 23:50~00:20 제외) 자동 판별 함수(`is_forex_available_time`) 탑재<br>• **스케줄러 2단계 감시 등록**: 주간/야간(09:00~23:50) 및 심야 연장(00:20~02:00) 10분 주기 등록 (`core/scheduler.py`)<br>• **스케줄러 30초 심박(Heartbeat) 엔진 보강**: 30초 주기 DB 기록(`update_heartbeat`) 및 기동 즉시 첫 심박 보장으로 "프로세스 응답 없음" 버그 해결<br>• 대시보드 외환 탭 강화: DXY/3개월 평균 메트릭, DCA 파라미터 설정 및 진행 모니터링 카드, 즉시 평가 버튼 탑재 |
 | **2026-10-19 (월)** | **환전 안전장치 & 실시간 환율 & 미국 일봉 시세(백테스트) API & 스케줄러 최적화** | • **환전 confirm_token 에러 해결**: 메리츠 상태변경 2단계 안전장치(`safety.preview()`)를 `execute_exchange`에 연동하여 1회용 `confirm_token` 자동 취득 및 요청 파라미터 전달 구현 완료<br>• **mac_address 및 규격 점검**: 메리츠 라이브러리(`client.py`)에서 `headers()`를 통해 12자리 단말 MAC 주소를 자동 포함 전송함을 검증하고, 명세에 맞추어 `frcr_amt` 규격(문자열 소수점 3자리) 보완<br>• **실시간 환율 원스톱 조회 API 신설**: `forex_manager.get_rates_summary("USD")`를 통해 기준환율, 적용 매수환율(`by_rate`), 적용 매도환율(`sl_rate`), 우대율(`dcrt`), 스프레드를 일괄 조회하는 기능 구현<br>• **대시보드 실시간 환율 버튼 및 3대 환율 표시**: `render_forex_tab`에 **[🔄 실시간 환율 조회]** 버튼을 추가하고, 기준 환율 메트릭 아래에 매수 환율(원화➔달러)과 매도 환율(달러➔원화)을 명확하게 동시 표시하도록 고도화<br>• **미국 일봉 시세(백테스트) API 파라미터 오류 해결**: `ovs_market_candles_days` 필수 파라미터(`dely_rltm_cls_code="0"`, `mod_stpr_cls_code="0"`) 및 기간 조회(`from`, `to`) 누락 보완 완료 ➔ TQQQ 220일 과거 데이터 수집 및 백테스트 정상화<br>• **스케줄러 로그 최적화**: APScheduler(`apscheduler.executors.default`)의 30초 주기 반복 실행 로그(`Running job... / executed successfully`) 및 `meritz` HTTP 통신 로그를 `WARNING`으로 필터링하여 로그 노이즈 대폭 차단<br>• **환율 및 외환 DCA 감시 주기 1분 단축**: 스케줄러의 외환 DCA 조건 평가 및 실시간 USD/KRW 환율 갱신 주기를 10분에서 **1분**으로 단축 적용 완료 |
 | **2026-10-24 (토)** | **백테스트-실전투자 DB 완전 격리 & 차수 비정상 전환 결함 해결 & DB 정상화** | • **원인 규명**: 백테스트 시뮬레이션 중 전량 매도 발생 시 `_handle_cycle_finish_and_restart`에서 `use_db` 체크가 누락되어 실제 운용 DB의 `finish_strategy_db` 및 `save_state_db`가 호출되고 텔레그램 메시지가 발송되던 결함 발견<br>• **3중 격리 안전망 구축**: `cavr.py` 내 모든 차수 전환/상태 저장/알림 로직에 `use_db` 조건 분기 탑재, `backtest.py`에 고유 네임스페이스(`BACKTEST_`) 및 격리 파일 경로 주입, `database.py`에 백테스트 상태 저장 차단 Safety Guard 탑재<br>• **실제 DB 완전 복구**: `finished_strategy_state`에 오염 저장되었던 `TQQQ_1차` ~ `TQQQ_6차` 레코드 6건 삭제 및 활성 `strategy_state`의 TQQQ 전략을 정상 기본 0차(`strategy_name=''`)로 초기화 완료<br>• **격리 무결성 검증**: TQQQ 220일 백테스트 재실행 후 실제 DB 레코드 수 및 활성 상태가 단 1건도 변하지 않음을 자동 검증 통과 |
+| **2026-12-30 (수)** | **메리츠 공식 Open API 최신 동기화(12/21) & 주문 규격/연속조회/환전 정책 전면 반영** | • **공식 `open-api` 저장소 최신화(`9a66dc4`, 2026-12-21)**: REST API 73건 ➔ **109건(+36건)**, 초당 호출 한도(TPS) **10 ➔ 20**, FID 시세 30건 연속조회(`PAGING_BY_TR_CONT`), `docs/faq.md`·`docs/errors.md`·`strategy-studio/` 반영<br>• **국내/미국 주문 규격 결함 수정 (`meritz_kr.py`, `meritz_us.py`)**: `odqt`/`oder_unpr`/`orgl_oder_no` 정수(number) 타입 보정, 미국 거래소 벤더코드(`NASD`/`AMEX` ➔ `0537`/`0066`/`0321`) 교정, 미국 지정가(`01`)·시장가(`05`)·LOC(`32`/`7`)·MOC(`34`/`7`) 매핑 및 매수 시장가성 주문(`4155`) 사전 차단, 미국 점검시간 키 오타 보정<br>• **연속조회(`paginate`) 및 미체결/체결 내역 조회 구현**: 일봉(`market_candles_days`, `ovs_market_candles_days`) 및 보유잔고(`holdings`, `ovs_holdings`)에 `paginate()` 전면 적용, `fetch_open_orders`·`fetch_execution_history` 실API 연동 완료<br>• **환전 공식 정책 반영 (`forex.py`, `dashboard.py`)**: 반대 방향 환전 5분 제한 쿨다운 가드(`_is_opposite_fx_cooldown`) 탑재 및 대시보드 환전 탭에 ±0.3 환율 괴리·반복 환전 모니터링 주의사항 표출 |
 
 ---
 
@@ -207,6 +208,31 @@
    - `finished_strategy_state` 테이블에서 백테스트 시 생성된 `TQQQ_1차` ~ `TQQQ_6차` 레코드 6건 삭제 완료.
    - `strategy_state` 테이블의 TQQQ 전략명을 기본 0차(`strategy_name=''`)로 되돌리고, 회차(T=0.0), 평단가, 잔고를 초기 상태로 복구 완료.
    - 실제 TQQQ 220일 일봉 데이터를 바탕으로 CA 백테스트를 재실행하여, 내부적으로 수차례 차수 전환이 일어나도 실제 DB의 레코드 수(`strategy_state`, `finished_strategy_state`)와 내용이 단 1건도 변하지 않음을 자동 검증 통과.
+
+### 8) 2026-12-30 (수) 메리츠 공식 Open API 최신 동기화(2026-12-21) 및 주문·연속조회·환전 정책 반영
+1. **메리츠 공식 저장소(`meritz-securities/open-api`) 최신 동기화 (`2cef2e9` ➔ `9a66dc4`)**:
+   - REST API 73건 ➔ **109건(+36건)** 확대(재무제표 8종, 국내/해외 순위·조건검색, 투자자 추정치, 관심종목 복수 시세 `market_prices_multi` 등).
+   - REST 호출 한도(TPS) **10 ➔ 20건/초**(앱키 기준 합산)로 상향.
+   - 2026-11-26부터 적용된 **FID 시세 API 30건 연속조회(`tr_cont=1` + `tr_cont_key`)**를 SDK `paginate()`(`PAGING_BY_TR_CONT`)가 자동 지원.
+   - 정정·취소 원주문번호 기준이 국내·해외 모두 직전 정정 건 `oder_no`로 통일(`corrections.json`), `docs/faq.md` 및 `docs/errors.md` 대폭 보강.
+2. **국내/미국 브로커 주문 규격 정합성 보완 (`core/brokers/meritz_kr.py`, `core/brokers/meritz_us.py`)**:
+   - **국내(`orders_buy`/`orders_sell`)**: `odqt`, `oder_unpr`, `orgl_oder_no`를 문자열에서 명세 규격인 **정수(`int`)**로 수정, CAVR/Kiwoom `price_type`을 메리츠 `(oder_cls_code, oder_cond_cls_code)`로 완전 매핑(스톱지정가 `aspr_cond_prc` 포함).
+   - **미국(`ovs_orders_buy`/`ovs_orders_sell`)**:
+     - 거래소 벤더코드(`ovrs_exch_vndr_idno`)를 오류 유발 문자열(`NASD`/`AMEX`)에서 공식 숫자 코드(`0537` 나스닥, `0066` 아멕스/Arca, `0321` 뉴욕)로 교정 및 `ETF_list_us.txt` 전 종목 반영.
+     - 주문구분/조건코드를 공식 명세(지정가 `01`/`0`, 시장가 `05`/`0`, **LOC `32`/`7`**, MOC `34`/`7`, LOO `31`/`2`, MOO `33`/`2`)에 맞게 교정하고, 미국 매수 불가 유형(`33`/`34`/`37`/`38`, 오류 `4155`) 사전 차단 및 `odqt` 정수화(`int`), $1 미만 소수점 4자리 대응.
+     - 점검시간 필터에 누락된 해외 주문 키(`ovs_orders_buy`, `ovs_orders_sell`, `ovs_orders_history`, `ovs_orders_today`) 보완.
+3. **연속조회(`paginate`) 전면 적용 및 미체결/체결 내역 조회 구현**:
+   - `fetch_daily_chart`(국내·미국 일봉)에 `from`/`to` 기간 지정 및 `paginate()`를 적용하여 40건 제한 없이 300일+ 과거 데이터를 안정적으로 수집하도록 개선.
+   - `get_account_equity`(국내/미국) 및 `dashboard.py`의 `fetch_meritz_account_data`에 `paginate()`를 적용하여 30종목 초과 보유 시 누락 방지.
+   - 스텁(`return []`)이던 `fetch_open_orders` 및 `fetch_execution_history`를 메리츠 `orders_history`, `ovs_orders_today`, `ovs_orders_history` API와 연동하여 중복 주문 방지 및 거래 내역 동기화 기능 활성화.
+4. **환전 공식 정책 방어 및 안내 보강 (`core/forex.py`, `dashboard.py`)**:
+   - 메리츠 공식 정책(반대 방향 환전 5분 제한, 조회환율 대비 ±0.3 괴리 시 거절, 환차익 목적 반복 환전 모니터링 시 단계적 정지)을 반영하여 `ForexDcaEngine`에 반대 방향 5분 쿨다운 가드(`_is_opposite_fx_cooldown`)를 추가하고 대시보드 외환 탭에 안내 문구 표출.
+5. **2027-01-02 Super365 CORE 플랜 환율 우대 조건 반영 (`config/settings.py`, `core/database.py`, `core/forex.py`, `dashboard.py`)**:
+   - **우대 구간 정책 설정**: 월 USD 환전금액 **500만원 이하 99% 우대 / 500만원 초과 90% 우대** (`FX_PLAN_NAME="CORE"`, `FX_PREF_LIMIT_KRW=5000000`, `FX_PREF_RATE_UNDER_LIMIT=99.0`, `FX_PREF_RATE_OVER_LIMIT=90.0`).
+   - **월간 누적 환전 한도 추적**: `get_monthly_forex_volume_db` 및 `forex_manager.get_monthly_fx_tier_status()` 구축 — 메리츠 서버 당월 환전 이력(`fx_exchanges_history`)을 우선 집계하고 로컬 DB로 폴백하여 당월 누적액·잔여 99% 한도·적용 우대율 실시간 산출.
+   - **구간별 예상 비용 & 초과 경고**: `estimate_exchange_cost()`로 500만원 경계를 걸치는 거래의 가중 평균 우대율·예상 스프레드·초과 금액을 계산하여 수동 환전 UI 및 모의/실거래 텔레그램 알림에 반영.
+   - **Forex DCA 한도 보호 가드**: `pause_on_pref_limit`(기본 ON) 옵션 추가 — 당월 500만원(99% 우대) 한도 초과 시 신규 DCA 분할매수를 자동 일시정지(익절 매도는 정상 허용).
+   - **대시보드 UI 전면 갱신**: 기존 "100% 우대 / No Spread" 배너·사이드바 배지를 Super365 CORE 플랜 동적 구간 배지 및 월간 500만원 한도 진행률 카드로 교체.
 
 ---
 

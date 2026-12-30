@@ -1964,6 +1964,50 @@ def get_forex_history_db(limit: int = 50) -> list:
         return []
 
 
+def get_monthly_forex_volume_db(
+    year_month: str = None,
+    symbol: str = "USD",
+    include_simulator: bool = False
+) -> dict:
+    """특정 월(YYYYMM) 누적 환전 거래금액(원화/외화) 및 건수 집계 (Super365 CORE 플랜 월 500만원 우대한도 추적)"""
+    try:
+        import pytz
+        if not year_month:
+            year_month = datetime.now(pytz.timezone("Asia/Seoul")).strftime("%Y%m")
+        ym_clean = str(year_month).replace("-", "")[:6]
+        sym = str(symbol).upper()
+
+        conn = get_connection()
+        cursor = conn.cursor()
+        if include_simulator:
+            cursor.execute("""
+                SELECT COALESCE(SUM(wncr_amt), 0.0), COALESCE(SUM(frcr_amt), 0.0), COUNT(*)
+                FROM forex_history
+                WHERE REPLACE(trade_date, '-', '') LIKE ?
+                  AND UPPER(crcd) = ?
+            """, (f"{ym_clean}%", sym))
+        else:
+            cursor.execute("""
+                SELECT COALESCE(SUM(wncr_amt), 0.0), COALESCE(SUM(frcr_amt), 0.0), COUNT(*)
+                FROM forex_history
+                WHERE REPLACE(trade_date, '-', '') LIKE ?
+                  AND UPPER(crcd) = ?
+                  AND COALESCE(channel, '') NOT IN ('SIMULATOR', 'TEST')
+            """, (f"{ym_clean}%", sym))
+        row = cursor.fetchone()
+        conn.close()
+        return {
+            "year_month": f"{ym_clean[:4]}-{ym_clean[4:6]}",
+            "crcd": sym,
+            "total_krw": float(row[0] or 0.0) if row else 0.0,
+            "total_frcr": float(row[1] or 0.0) if row else 0.0,
+            "tx_count": int(row[2] or 0) if row else 0,
+        }
+    except Exception as e:
+        logger.error(f"❌ [Forex DB] 월간 환전 누적액 조회 실패: {e}")
+        return {"year_month": "", "crcd": str(symbol).upper(), "total_krw": 0.0, "total_frcr": 0.0, "tx_count": 0}
+
+
 def save_forex_strategy_state_db(strategy_id: str, state_dict: dict) -> bool:
     """외환 조건부 분할 자동매매 (Forex DCA) 전략 상태 저장"""
     try:
@@ -2058,6 +2102,7 @@ def load_forex_strategy_state_db(strategy_id: str = "DEFAULT") -> dict:
         "sell_strategy_type": "SPLIT_3",  # "SPLIT_3" (1%, 2%, 3% 분할 매도), "FULL_TARGET" (목표 수익률 전액 매도)
         "target_sell_profit_pct": 1.5,
         "sell_stage": 0,
+        "pause_on_pref_limit": True,      # Super365 CORE 월 500만원(99% 우대) 한도 초과 시 신규 분할매수 일시정지
         "status": "IDLE"
     }
     try:

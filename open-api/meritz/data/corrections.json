@@ -79,8 +79,8 @@
       ],
       "kind": "연속조회를 지원한다고 적혀 있으나 실제 동작이 확인되지 않음",
       "portal_example": "tr_cont 에 \"1\" 을 넣으면 다음 페이지를 요청합니다.",
-      "actual": "tr_cont·tr_cont_key 를 선언한 API 는 15건이고 그중 3건(market_investors · market_investors_detail · ovs_market_trades_ticks)만 포털이 지원하지 않는다고 밝힙니다. 실제로 연속조회가 이어지는 API 는 transactions · orders_history · ovs_orders_history · ref_ovs_exchanges · holdings · ovs_holdings 여섯 건입니다. 키는 쿼리스트링으로 보냅니다(헤더로 보내면 공백이 긴 키를 방화벽이 막습니다). 나머지는 tr_cont 를 선언해도 한 페이지로 끝납니다.",
-      "workaround": "연속조회 루프를 짜기 전에 rsp_cd 가 5762 로 오는지, tr_cont_key 가 실려 오는지를 첫 응답에서 먼저 확인하십시오. 5766·5820 이면 페이지가 하나입니다. 무조건 루프를 돌리면 같은 첫 페이지를 반복해 받아 중복 자료를 쌓습니다.",
+      "actual": "연속조회가 이어지는 API 는 두 계열입니다. 계좌 계열 6건(transactions · orders_history · ovs_orders_history · ref_ovs_exchanges · holdings · ovs_holdings)은 rsp_cd 5762 로 다음 페이지를 알립니다. 시세 계열 30건(국내·해외 일봉·분봉·체결추이, 순위, 투자자 순위, VI 발동 종목, 해외 조건검색)은 성공 코드 0000 과 응답 본문의 tr_cont 1 로 다음 페이지를 알립니다. 두 계열 모두 키는 쿼리스트링으로 보냅니다(헤더로 보내면 공백이 긴 키를 방화벽이 막습니다). 이 항목의 keys 에 적힌 API 는 명세에 tr_cont 를 선언하지만 다음 페이지가 이어지는 것이 검증되지 않았습니다.",
+      "workaround": "연속조회 루프를 짜기 전에 첫 응답에서 다음 페이지 신호를 먼저 확인하십시오. 계좌 계열은 rsp_cd 가 5762 이고 tr_cont_key 가 실려 오는지, 시세 계열은 응답의 tr_cont 가 1 인지 봅니다. 5766·5820 이거나 tr_cont 가 0 이면 페이지가 하나입니다. 신호를 보지 않고 루프를 돌리면 같은 첫 페이지를 반복해 받아 중복 자료를 쌓습니다.",
       "caution": "tr_cont_key 는 오른쪽에 공백이 붙어 내려옵니다. 잘라내거나 다시 인코딩하면 다른 구간을 받거나 거짓 0건이 옵니다. 받은 문자열 그대로 URL 인코딩해 보내십시오.",
       "degraded": false
     },
@@ -101,10 +101,10 @@
         "ovs_orders_modify",
         "ovs_orders_cancel"
       ],
-      "kind": "정정·취소의 원주문번호 기준이 국내와 해외가 다름",
+      "kind": "정정·취소의 원주문번호는 정정·취소하려는 주문의 번호",
       "portal_example": "정정할 주문의 번호를 입력합니다. 주문 접수 응답 또는 주문내역 조회의 oder_no 입니다.",
-      "actual": "국내는 최초 주문의 번호를 계속 써야 하고, 해외는 직전 정정 건의 번호를 써야 합니다. 같은 문장이 두 API 에 붙어 있지만 기준이 반대입니다.",
-      "workaround": "국내를 두 번 정정하실 때는 첫 주문의 oder_no 를 그대로 다시 쓰고, 해외는 직전 정정 응답의 oder_no 로 바꿔 쓰십시오.",
+      "actual": "국내와 해외 모두 정정·취소하려는 주문의 번호를 넣습니다. 이미 정정한 주문이면 그 정정 건의 번호입니다.",
+      "workaround": "다시 정정·취소하실 때는 직전 정정 응답의 oder_no 를 쓰십시오.",
       "degraded": false
     },
     {

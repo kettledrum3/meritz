@@ -21,13 +21,14 @@ if str(OPEN_API_DIR) not in sys.path:
     sys.path.insert(0, str(OPEN_API_DIR))
 
 try:
-    from meritz import client, load_catalog, MeritzError  # type: ignore
+    from meritz import client, load_catalog, MeritzError, paginate  # type: ignore
     from meritz.core import safety  # type: ignore
 except ImportError:
 
     client = None
     load_catalog = None
     MeritzError = Exception
+    paginate = None
     safety = None
 
 from core.brokers.base import Broker
@@ -36,17 +37,48 @@ from core.notifier import send_telegram_message
 
 logger = logging.getLogger(__name__)
 
-# 거래소 코드 기본 매핑 (티커별 거래소)
-# 메리츠 해외 거래소 코드: OQ(나스닥), NY(뉴욕), AX(아멕스/Arca)
+# 거래소 코드 매핑: 티커 -> (시세용 mrkt_cls_code, 주문용 ovrs_exch_vndr_idno)
+# 메리츠 공식 명세:
+#   시세 mrkt_cls_code: OQ(나스닥), NY(뉴욕), AX(아멕스/NYSE Arca)
+#   주문 ovrs_exch_vndr_idno: 0537(나스닥), 0321(뉴욕), 0066(아멕스/NYSE Arca)
 EXCHANGE_CODE_MAP = {
-    "SOXL": ("AX", "AMEX"),
-    "TQQQ": ("OQ", "NASD"),
-    "UPRO": ("AX", "AMEX"),
-    "SPY":  ("AX", "AMEX"),
-    "QQQ":  ("OQ", "NASD"),
-    "AAPL": ("OQ", "NASD"),
-    "NVDA": ("OQ", "NASD"),
-    "TSLA": ("OQ", "NASD"),
+    # NASDAQ (OQ / 0537)
+    "TQQQ": ("OQ", "0537"),
+    "QQQ":  ("OQ", "0537"),
+    "AAPL": ("OQ", "0537"),
+    "NVDA": ("OQ", "0537"),
+    "TSLA": ("OQ", "0537"),
+    "MSFT": ("OQ", "0537"),
+    "AMZN": ("OQ", "0537"),
+    "GOOGL": ("OQ", "0537"),
+    "META": ("OQ", "0537"),
+    # AMEX / NYSE Arca ETF/ETN (AX / 0066)
+    "SOXL": ("AX", "0066"),
+    "UPRO": ("AX", "0066"),
+    "SPY":  ("AX", "0066"),
+    "SPXL": ("AX", "0066"),
+    "TECL": ("AX", "0066"),
+    "TNA":  ("AX", "0066"),
+    "LABU": ("AX", "0066"),
+    "FAS":  ("AX", "0066"),
+    "CURE": ("AX", "0066"),
+    "DFEN": ("AX", "0066"),
+    "DPST": ("AX", "0066"),
+    "DRN":  ("AX", "0066"),
+    "DUSL": ("AX", "0066"),
+    "HIBL": ("AX", "0066"),
+    "MIDU": ("AX", "0066"),
+    "NAIL": ("AX", "0066"),
+    "PILL": ("AX", "0066"),
+    "RETL": ("AX", "0066"),
+    "TPOR": ("AX", "0066"),
+    "UDOW": ("AX", "0066"),
+    "UMDD": ("AX", "0066"),
+    "UTSL": ("AX", "0066"),
+    "WANT": ("AX", "0066"),
+    "WEBL": ("AX", "0066"),
+    "BNKU": ("AX", "0066"),
+    "FNGU": ("AX", "0066"),
 }
 
 
@@ -73,15 +105,18 @@ class MeritzUsBroker(Broker):
         logger.info("🇺🇸 MeritzUsBroker 초기화 완료 (기본 시장: US)")
 
     def _resolve_exchange(self, symbol: str) -> Tuple[str, str]:
-        """티커에 따른 (mrkt_cls_code, ovrs_exch_vndr_idno) 반환 (기본: 나스닥 'OQ', 'NASD')"""
+        """티커에 따른 (mrkt_cls_code, ovrs_exch_vndr_idno) 반환 (기본: 나스닥 'OQ', '0537')"""
         symbol_upper = symbol.upper()
-        return EXCHANGE_CODE_MAP.get(symbol_upper, ("OQ", "NASD"))
+        return EXCHANGE_CODE_MAP.get(symbol_upper, ("OQ", "0537"))
 
     def _call(self, key: str, params: dict) -> dict:
         """카탈로그 키 기반 API 호출 공통 헬퍼"""
         # 점검 시간대에 계좌/주문 관련 API 호출 시도 시 조용히 처리
-        if is_meritz_maintenance_time() and key in ("ovs_holdings", "ovs_currencies", "ovs_orders_estimate", "valuation", "deposit", "orders_buy", "orders_sell"):
-            logger.warning(f"⚠️ [Meritz US] 일일 전산 점검 시간 (23:50 ~ 00:15) 중이므로 [{key}] 호출을 건너뜁니다.")
+        if is_meritz_maintenance_time() and key in (
+            "ovs_holdings", "ovs_currencies", "ovs_orders_estimate", "valuation", "deposit",
+            "ovs_orders_buy", "ovs_orders_sell", "ovs_orders_history", "ovs_orders_today"
+        ):
+            logger.warning(f"⚠️ [Meritz US] 일일 전산 점검 시간 (23:50 ~ 00:20) 중이므로 [{key}] 호출을 건너뜁니다.")
             return {}
 
         api_spec = self.cat.get(key)
@@ -91,12 +126,49 @@ class MeritzUsBroker(Broker):
         if not res.get("ok"):
             err_msg = f"[{key}] 호출 실패: {res.get('error')} - {res.get('message')}"
             if "서비스 가능시간이 아닙니다" in str(res.get("message")):
-                logger.warning(f"⚠️ [Meritz US] 증권사 점검 시간 (23:50 ~ 00:15): {res.get('message')}")
+                logger.warning(f"⚠️ [Meritz US] 증권사 점검 시간 (23:50 ~ 00:20): {res.get('message')}")
             else:
                 logger.error(err_msg)
             raise RuntimeError(err_msg)
         body = res.get("body", {})
         return body.get("data") or {}
+
+    def _paginate(self, key: str, params: dict, max_pages: int = 20) -> list:
+        """연속조회(paginate) 지원 해외 API 공통 헬퍼 (계좌 + 2026-11-26 시세 30건)"""
+        if is_meritz_maintenance_time() and key in ("ovs_holdings", "ovs_orders_history"):
+            logger.warning(f"⚠️ [Meritz US] 일일 전산 점검 시간 (23:50 ~ 00:20) 중이므로 [{key}] 연속조회를 건너뜁니다.")
+            return []
+        api_spec = self.cat.get(key)
+        if not api_spec:
+            raise ValueError(f"카탈로그에서 해외 API 키를 찾을 수 없습니다: {key}")
+        if paginate is not None:
+            res = paginate(self.client, api_spec, params, max_pages=max_pages)
+            return res.get("rows") or []
+        data = self._call(key, params)
+        return data if isinstance(data, list) else ([data] if data else [])
+
+    @staticmethod
+    def _map_order_codes(price_type: str) -> Tuple[str, str]:
+        """CAVR/Kiwoom price_type 코드를 메리츠 해외 (oder_cls_code, oder_cond_cls_code)로 변환
+        공식 명세:
+          - 01(지정가), 05(시장가), 35~38(VWAP/TWAP) -> cond '0'
+          - 31(LOO), 33(MOO) -> cond '2'
+          - 32(LOC), 34(MOC) -> cond '7'
+        """
+        pt = str(price_type or "00").strip().upper()
+        mapping = {
+            "00": ("01", "0"), "0": ("01", "0"), "01": ("01", "0"), "LIMIT": ("01", "0"),
+            "03": ("05", "0"), "3": ("05", "0"), "05": ("05", "0"), "MARKET": ("05", "0"),
+            "30": ("32", "7"), "32": ("32", "7"), "LOC": ("32", "7"),
+            "33": ("34", "7"), "34": ("34", "7"), "MOC": ("34", "7"),
+            "31": ("31", "2"), "LOO": ("31", "2"),
+            "MOO": ("33", "2"),
+            "26": ("35", "0"), "35": ("35", "0"),
+            "27": ("36", "0"), "36": ("36", "0"),
+            "37": ("37", "0"), "VWAP": ("37", "0"),
+            "38": ("38", "0"), "TWAP": ("38", "0"),
+        }
+        return mapping.get(pt, ("01", "0"))
 
     def get_price(self, symbol: str) -> float:
         """미국 주식 현재가 조회 (symbol: 티커, 예: 'SOXL', 'AAPL')"""
@@ -210,12 +282,13 @@ class MeritzUsBroker(Broker):
         return 0.0
 
     def get_account_equity(self, symbol: str) -> Tuple[float, float, float]:
-        """(보유수량, 평균매입가, 평가금액) 반환 (단위: USD)"""
+        """(보유수량, 평균매입가, 평가금액) 반환 (단위: USD, 30종목 초과 시 연속조회 지원)"""
         symbol = symbol.upper()
         try:
-            holdings = self._call("ovs_holdings", {})
-            rows = holdings if isinstance(holdings, list) else [holdings]
+            rows = self._paginate("ovs_holdings", {}, max_pages=10)
             for row in rows:
+                if not isinstance(row, dict):
+                    continue
                 row_symbol = (row.get("ovrs_stck_symb_iscd") or row.get("iscd") or "").upper()
                 if row_symbol == symbol:
                     shares = float(row.get("ovrs_cblc_qty", 0.0) or row.get("hld_qty", 0.0))
@@ -284,24 +357,40 @@ class MeritzUsBroker(Broker):
         stop_price: Optional[float] = None
     ) -> bool:
         """
-        미국 주식 주문 전송
+        미국 주식 주문 전송 (메리츠 공식 명세 준수)
         - ovrs_stck_symb_iscd: 티커 (예: 'SOXL')
-        - oder_cls_code: 00 (지정가), 01 (시장가)
+        - ovrs_exch_vndr_idno: 벤더코드 ('0537' 나스닥, '0066' 아멕스/Arca, '0321' 뉴욕)
+        - oder_cls_code / oder_cond_cls_code:
+            지정가('01','0'), 시장가('05','0'), LOO('31','2'), LOC('32','7'), MOO('33','2'), MOC('34','7')
+        - odqt: 정수(number)
+        - ovrs_stck_oder_prc: 문자열(지정가 계열은 $1 이상 소수점 2자리 / $1 미만 4자리, 시장가 계열은 '0')
         """
         symbol = symbol.upper()
         _, exch_vndr = self._resolve_exchange(symbol)
         key = "ovs_orders_buy" if order_type == "BUY" else "ovs_orders_sell"
-        oder_cls_code = "01" if price_type in ("03", "MARKET") else "00"
+        oder_cls_code, oder_cond_cls_code = self._map_order_codes(price_type)
 
-        # 가격 보정 (미국 소수점 2자리)
-        order_price = f"{price:.2f}" if oder_cls_code == "00" else "0"
+        # 공식 정책(오류코드 4155): 미국 매수는 MOO(33)·MOC(34)·VWAP(37)·TWAP(38) 불가
+        if order_type == "BUY" and oder_cls_code in ("33", "34", "37", "38"):
+            err = f"❌ [Meritz US 주문 차단] 미국 매수에서는 시장가성 조건주문(oder_cls_code={oder_cls_code})을 지원하지 않습니다(오류 4155)."
+            logger.error(err)
+            return False
+
+        # 시장가 계열(05, 33, 34, 37, 38)은 단가 '0', 지정가 계열은 $1 이상 0.01 / 미만 0.0001 단위 (최대 4자리)
+        market_family = {"05", "33", "34", "37", "38"}
+        if oder_cls_code in market_family:
+            order_price = "0"
+        elif price >= 1.0:
+            order_price = f"{price:.2f}"
+        else:
+            order_price = f"{price:.4f}"
 
         body = {
             "ovrs_stck_symb_iscd": symbol,
             "ovrs_exch_vndr_idno": exch_vndr,
             "oder_cls_code": oder_cls_code,
-            "oder_cond_cls_code": "0",  # 일반
-            "odqt": str(int(qty)),
+            "oder_cond_cls_code": oder_cond_cls_code,
+            "odqt": int(qty),
             "ovrs_stck_oder_prc": order_price,
             "warn_cnfr_yn": "N"
         }
@@ -309,13 +398,14 @@ class MeritzUsBroker(Broker):
         api_spec = self.cat.get(key)
         try:
             # 안전장치 확인 (confirm_token 발급)
-            pv = safety.preview(api_spec, body, settings.MERITZ_BASE_URL, settings.MERITZ_APP_KEY)
+            body_to_verify = api_spec.body_params(body) if hasattr(api_spec, "body_params") else body
+            pv = safety.preview(api_spec, body_to_verify, settings.MERITZ_BASE_URL, settings.MERITZ_APP_KEY)
             confirm_token = pv.get("confirm_token")
 
             # 실제 주문 호출
             res = self.client.call(api_spec, {**body, "confirm_token": confirm_token})
             if res.get("ok"):
-                msg = f"✅ [Meritz US {order_type} 주문 성공] {symbol} {qty}주 @ ${order_price} ({strategy}/{strategy_name})"
+                msg = f"✅ [Meritz US {order_type} 주문 성공] {symbol} {int(qty)}주 @ ${order_price} (cls={oder_cls_code}, cond={oder_cond_cls_code}, {strategy}/{strategy_name})"
                 logger.info(msg)
                 send_telegram_message(msg)
                 return True
@@ -414,7 +504,7 @@ class MeritzUsBroker(Broker):
         return {"rate": 1334.95, "diff": 0.0, "pct": 0.0, "source": "FALLBACK"}
 
     def fetch_daily_chart(self, symbol: str, days: int = 300) -> List[dict]:
-        """미국 주식 일봉 시세 조회 (ovs_market_candles_days)"""
+        """미국 주식 일봉 시세 조회 (ovs_market_candles_days + 2026-11-26 연속조회 paginate 지원)"""
         symbol = symbol.upper()
         mrkt_cls_code, _ = self._resolve_exchange(symbol)
         try:
@@ -431,13 +521,16 @@ class MeritzUsBroker(Broker):
                 "from": start_dt,
                 "to": end_dt
             }
-            res = self._call("ovs_market_candles_days", params)
-            rows = res if isinstance(res, list) else [res]
+            rows = self._paginate("ovs_market_candles_days", params, max_pages=15)
+            seen_dates = set()
             chart = []
-            for row in rows[:days]:
-                d = row.get("date") or row.get("stck_bsop_date")
-                if not d:
+            for row in rows:
+                if not isinstance(row, dict):
                     continue
+                d = row.get("date") or row.get("stck_bsop_date")
+                if not d or d in seen_dates:
+                    continue
+                seen_dates.add(d)
                 # 필드 매핑: oprc(시가), hprc(고가), lprc(저가), prpr(종가), acml_vol(거래량)
                 open_p = float(row.get("oprc") or row.get("open_pric") or row.get("stck_oprc") or 0.0)
                 high_p = float(row.get("hprc") or row.get("high_pric") or row.get("stck_hgpr") or 0.0)
@@ -453,16 +546,83 @@ class MeritzUsBroker(Broker):
                     "Close": close_p,
                     "Volume": vol
                 })
+                if len(chart) >= days:
+                    break
             return chart
         except Exception as e:
             logger.error(f"[Meritz US] 일봉 조회 실패 ({symbol}): {e}")
             return []
 
     def fetch_open_orders(self, symbol: str) -> List[dict]:
-        """미체결 내역 조회 (ovs_orders_history / ovs_orders_today 필터)"""
-        return []
+        """미국 당일 미체결 주문 내역 조회 (ovs_orders_today)"""
+        symbol = symbol.upper()
+        try:
+            data = self._call("ovs_orders_today", {
+                "cntg_cls_code": "2",   # 미체결
+                "seln_byov_clcd": "0",  # 전체
+            })
+            rows = data if isinstance(data, list) else ([data] if isinstance(data, dict) and data else [])
+            result = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                row_sym = (row.get("ovrs_stck_symb_iscd") or row.get("iscd") or "").upper()
+                if row_sym != symbol:
+                    continue
+                ncnt = float(row.get("ncnt_qty") or 0.0)
+                if ncnt <= 0:
+                    continue
+                result.append({
+                    "odno": str(row.get("oder_no") or ""),
+                    "ft_ord_unpr3": float(row.get("ovrs_stck_oder_prc") or 0.0),
+                    "nccs_qty": ncnt,
+                    "ft_ord_qty3": float(row.get("odqt") or 0.0),
+                    "sll_buy_dvsn_cd": "1" if str(row.get("seln_byov_clcd")) == "1" else "2",
+                    "ord_dt": str(row.get("oder_date") or ""),
+                    "ord_tmd": str(row.get("oder_pros_time") or "")[:6],
+                    "ovrs_ord_dvsn_cd": str(row.get("aspr_type_code") or "01"),
+                })
+            return result
+        except Exception as e:
+            logger.warning(f"[Meritz US] 미체결 내역 조회 실패 ({symbol}): {e}")
+            return []
 
     def fetch_execution_history(self, symbol: str, start_date: str, end_date: str) -> List[dict]:
-        """체결 내역 조회 (ovs_orders_history)"""
-        return []
+        """미국 기간 체결 내역 조회 (ovs_orders_history 연속조회)"""
+        symbol = symbol.upper()
+        try:
+            s_str = start_date.replace("-", "")[:8]
+            e_str = end_date.replace("-", "")[:8]
+            rows = self._paginate("ovs_orders_history", {
+                "oder_sta_date": s_str,
+                "oder_fin_date": e_str,
+                "seln_byov_clcd": "0",
+                "cntg_cls_code": "1",  # 체결
+            }, max_pages=10)
+            result = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                row_sym = str(row.get("iscd") or "").strip().upper()
+                if row_sym != symbol:
+                    continue
+                qty = float(row.get("cntg_dqty") or 0.0)
+                if qty <= 0:
+                    continue
+                prc = float(row.get("cntg_crnc_prc") or row.get("ovrs_stck_oder_prc") or 0.0)
+                cntg_ymdh = str(row.get("cntg_ymdh") or "").strip()
+                time_part = cntg_ymdh[-6:] if len(cntg_ymdh) >= 6 else "000000"
+                result.append({
+                    "odno": str(row.get("oder_no") or ""),
+                    "date": str(row.get("oder_date") or ""),
+                    "time": time_part,
+                    "side": "SELL" if str(row.get("seln_byov_clcd")) == "1" else "BUY",
+                    "price": prc,
+                    "qty": qty,
+                    "total_amount": float(row.get("cntg_camt") or (prc * qty)),
+                })
+            return result
+        except Exception as e:
+            logger.warning(f"[Meritz US] 체결 내역 조회 실패 ({symbol}): {e}")
+            return []
 

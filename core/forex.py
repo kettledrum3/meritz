@@ -32,7 +32,7 @@ except ImportError:
 
 from config.settings import settings
 from core.database import (
-    log_forex_trade_db, get_forex_history_db, save_exchange_rate_db,
+    log_forex_trade_db, get_forex_history_db, get_monthly_forex_volume_db, save_exchange_rate_db,
     save_forex_strategy_state_db, load_forex_strategy_state_db
 )
 from core.notifier import send_telegram_message
@@ -89,7 +89,12 @@ class MeritzForexManager:
         self.client = client()
         self._dxy_cache: Tuple[float, float] = (0.0, 0.0)  # (timestamp, dxy_value)
         self._3m_avg_cache: Dict[str, Tuple[float, float]] = {}  # symbol -> (timestamp, avg_val)
-        logger.info("💱 MeritzForexManager 초기화 완료")
+        self._monthly_fx_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}  # symbol -> (timestamp, status_dict)
+        logger.info(
+            f"💱 MeritzForexManager 초기화 완료 "
+            f"(플랜: Super365 {settings.FX_PLAN_NAME} | 월 {int(settings.FX_PREF_LIMIT_KRW):,}원 이하 "
+            f"{settings.FX_PREF_RATE_UNDER_LIMIT:.0f}% / 초과 {settings.FX_PREF_RATE_OVER_LIMIT:.0f}% 우대)"
+        )
 
     def _call(self, key: str, params: dict) -> dict:
         """카탈로그 키 기반 API 호출 공통 헬퍼"""
@@ -207,6 +212,7 @@ class MeritzForexManager:
                 "applied_rate": effective_rate,
                 "exrt_stnd_time": data.get("exrt_stnd_time", ""), # 환전 실행 시 필수 전달값
                 "spread": float(data.get("spead", 0.0)),
+                "base_spread": float(data.get("basc_spead", 0.0) or settings.FX_BASE_SPREAD_KRW),
                 "dcrt": float(data.get("dcrt", 0.0)),             # 우대 할인율(%)
                 "cust_grade": data.get("cust_grad_code_name", ""),
                 "by_rate": by_rate,
@@ -217,6 +223,146 @@ class MeritzForexManager:
         except Exception as e:
             logger.error(f"[FX] 환전 적용환율 조회 오류: {e}")
             return None
+
+    def get_monthly_fx_tier_status(self, symbol: str = "USD", force_refresh: bool = False) -> Dict[str, Any]:
+        """
+        Super365 CORE 플랜 월간 USD 환전 누적금액 및 적용 우대율 구간 조회 (2027-01-02 정책 반영)
+        - 월 환전금액 500만원 이하: 99% 우대
+        - 월 환전금액 500만원 초과: 90% 우대
+        메리츠 서버(fx_exchanges_history) 당월 체결 이력을 우선 조회하고, 실패 시 로컬 DB(forex_history)로 폴백합니다.
+        """
+        symbol = symbol.upper()
+        now_ts = time.time()
+        if not force_refresh and symbol in self._monthly_fx_cache:
+            cached_ts, cached_val = self._monthly_fx_cache[symbol]
+            if now_ts - cached_ts < 60.0:
+                return dict(cached_val)
+
+        kst_now = datetime.now(pytz.timezone("Asia/Seoul"))
+        ym_str = kst_now.strftime("%Y%m")
+        start_date = f"{ym_str}01"
+        end_date = kst_now.strftime("%Y%m%d")
+
+        monthly_used_krw = 0.0
+        monthly_used_frcr = 0.0
+        tx_count = 0
+        source = "LOCAL_DB"
+
+        # 1. 실서버 당월 환전 체결 이력 조회 (MTS/HTS 환전 내역까지 포함)
+        try:
+            rows = self.get_history(start_date, end_date)
+            api_krw = 0.0
+            api_frcr = 0.0
+            api_cnt = 0
+            valid_response = False
+            for r in rows:
+                if not isinstance(r, dict) or not r:
+                    continue
+                valid_response = True
+                r_crcd = str(r.get("crcd") or "").upper()
+                if r_crcd != symbol:
+                    continue
+                tr_amt = float(r.get("tr_amt") or 0.0)
+                frcr_amt = float(r.get("frcr_tr_amt") or 0.0)
+                if tr_amt > 0 or frcr_amt > 0:
+                    api_krw += tr_amt
+                    api_frcr += frcr_amt
+                    api_cnt += 1
+            if valid_response:
+                monthly_used_krw = api_krw
+                monthly_used_frcr = api_frcr
+                tx_count = api_cnt
+                source = "MERITZ_API"
+        except Exception as e:
+            logger.debug(f"[FX Monthly Tier] 실서버 당월 환전 이력 조회 스킵(DB 폴백): {e}")
+
+        # 2. 로컬 DB 집계와 비교하여 더 큰 값(또는 실서버 미조회 시 로컬 DB) 반영
+        db_vol = get_monthly_forex_volume_db(
+            year_month=ym_str,
+            symbol=symbol,
+            include_simulator=settings.MERITZ_READ_ONLY
+        )
+        if source != "MERITZ_API":
+            monthly_used_krw = db_vol["total_krw"]
+            monthly_used_frcr = db_vol["total_frcr"]
+            tx_count = db_vol["tx_count"]
+            source = "SIMULATOR_DB" if settings.MERITZ_READ_ONLY else "LOCAL_DB"
+        elif db_vol["total_krw"] > monthly_used_krw and not settings.MERITZ_READ_ONLY:
+            monthly_used_krw = db_vol["total_krw"]
+            monthly_used_frcr = max(monthly_used_frcr, db_vol["total_frcr"])
+            tx_count = max(tx_count, db_vol["tx_count"])
+
+        limit_krw = float(settings.FX_PREF_LIMIT_KRW)
+        rate_under = float(settings.FX_PREF_RATE_UNDER_LIMIT)
+        rate_over = float(settings.FX_PREF_RATE_OVER_LIMIT)
+
+        remaining_krw = max(0.0, limit_krw - monthly_used_krw)
+        usage_pct = min((monthly_used_krw / limit_krw) * 100.0, 100.0) if limit_krw > 0 else 100.0
+        is_over_limit = monthly_used_krw >= limit_krw
+        current_tier_rate = rate_over if is_over_limit else rate_under
+
+        status = {
+            "plan_name": settings.FX_PLAN_NAME,
+            "year_month": f"{ym_str[:4]}-{ym_str[4:6]}",
+            "crcd": symbol,
+            "monthly_used_krw": round(monthly_used_krw, 0),
+            "monthly_used_frcr": round(monthly_used_frcr, 2),
+            "monthly_limit_krw": limit_krw,
+            "remaining_krw": round(remaining_krw, 0),
+            "usage_pct": round(usage_pct, 1),
+            "is_over_limit": is_over_limit,
+            "current_tier_rate": current_tier_rate,
+            "rate_under_limit": rate_under,
+            "rate_over_limit": rate_over,
+            "tx_count": tx_count,
+            "source": source,
+        }
+        self._monthly_fx_cache[symbol] = (now_ts, status)
+        return dict(status)
+
+    def estimate_exchange_cost(
+        self,
+        est_krw: float,
+        stnd_rate: float,
+        base_spread: Optional[float] = None,
+        monthly_status: Optional[Dict[str, Any]] = None,
+        symbol: str = "USD"
+    ) -> Dict[str, Any]:
+        """
+        Super365 CORE 플랜 구간별(월 500만원 이하 99% / 초과 90%) 예상 환전 우대율 및 스프레드 비용 산출.
+        단일 거래가 500만원 경계를 걸치는 경우 구간별 가중 평균 우대율과 초과 금액을 함께 계산합니다.
+        """
+        tier = monthly_status or self.get_monthly_fx_tier_status(symbol=symbol)
+        used = float(tier["monthly_used_krw"])
+        limit = float(tier["monthly_limit_krw"])
+        rate_under = float(tier["rate_under_limit"])
+        rate_over = float(tier["rate_over_limit"])
+        b_spread = float(base_spread if (base_spread and base_spread > 0) else settings.FX_BASE_SPREAD_KRW)
+
+        est_krw = max(0.0, float(est_krw))
+        remaining = max(0.0, limit - used)
+        under_krw = min(est_krw, remaining)
+        over_krw = max(0.0, est_krw - remaining)
+
+        if est_krw > 0:
+            blended_pref_rate = (under_krw * rate_under + over_krw * rate_over) / est_krw
+        else:
+            blended_pref_rate = rate_over if used >= limit else rate_under
+
+        est_spread_per_usd = b_spread * (1.0 - blended_pref_rate / 100.0)
+        est_usd = (est_krw / stnd_rate) if stnd_rate > 0 else 0.0
+        est_fee_krw = est_usd * est_spread_per_usd
+
+        return {
+            "under_limit_krw": round(under_krw, 0),
+            "over_limit_krw": round(over_krw, 0),
+            "will_exceed_limit": over_krw > 0,
+            "projected_monthly_krw": round(used + est_krw, 0),
+            "blended_pref_rate": round(blended_pref_rate, 2),
+            "base_spread": round(b_spread, 4),
+            "est_spread_per_usd": round(est_spread_per_usd, 4),
+            "est_fee_krw": round(est_fee_krw, 0),
+        }
 
     def execute_exchange(
         self,
@@ -242,17 +388,23 @@ class MeritzForexManager:
             logger.error("❌ [FX] 환전 금액이 지정되지 않았습니다. (amount_usd 또는 amount_krw 필요)")
             return False
 
+        # 0. Super365 CORE 플랜 당월 누적 환전 한도(500만원) 현황 파악
+        tier_status = self.get_monthly_fx_tier_status(symbol=symbol)
+
         # 1. 최신 적용환율 견적 조회
         quote = self.get_applied_rate(direction=direction, symbol=symbol)
         if not quote or not quote.get("exrt_stnd_time") or quote.get("applied_rate", 0) <= 0:
             if settings.MERITZ_READ_ONLY:
                 logger.warning("⚠️ [FX] 실서버 견적 조회 실패 - READ_ONLY 모드이므로 모의 시뮬레이션 환율(1,420.0원)을 적용합니다.")
                 now_str = datetime.now().strftime("%Y%m%d%H%M%S")
+                sim_pref = tier_status["current_tier_rate"]
+                sim_spread = round(settings.FX_BASE_SPREAD_KRW * (1.0 - sim_pref / 100.0), 4)
                 quote = {
-                    "applied_rate": 1420.0,
+                    "applied_rate": 1420.0 + (sim_spread if mnec_clcd == "1" else -sim_spread),
                     "exrt_stnd_time": now_str,
-                    "spread": 0.0,
-                    "dcrt": 100.0,
+                    "spread": sim_spread,
+                    "base_spread": settings.FX_BASE_SPREAD_KRW,
+                    "dcrt": sim_pref,
                     "direction": "모의환전"
                 }
             else:
@@ -261,7 +413,6 @@ class MeritzForexManager:
 
         applied_rate = quote["applied_rate"]
         exrt_stnd_time = quote["exrt_stnd_time"]
-
 
         # 외화 금액 또는 원화 금액 산출 (명세: frcr_amt는 string(20), wncr_amt는 number(19) 정수)
         if amount_usd > 0:
@@ -273,15 +424,35 @@ class MeritzForexManager:
             frcr_amt_str = "0.000"  # 원화 기준일 때는 0.000 전달
             est_krw = wncr_amt_val
 
+        # CORE 플랜 구간별 예상 비용 및 월 500만원 한도 초과 여부 산출
+        cost_est = self.estimate_exchange_cost(
+            est_krw=est_krw,
+            stnd_rate=applied_rate,
+            base_spread=quote.get("base_spread"),
+            monthly_status=tier_status,
+            symbol=symbol
+        )
+        tier_notice = ""
+        if cost_est["will_exceed_limit"]:
+            tier_notice = (
+                f"\n• ⚠️ <b>CORE 플랜 월 {int(tier_status['monthly_limit_krw']):,}원 한도 초과</b> "
+                f"(초과분 {int(cost_est['over_limit_krw']):,}원 ➔ 우대율 {tier_status['rate_over_limit']:.0f}% 구간)"
+            )
+
         dir_text = "원화 ➔ 외화(USD)" if mnec_clcd == "1" else "외화(USD) ➔ 원화"
 
         # 2. 안전장치 (MERITZ_READ_ONLY) 점검
         if settings.MERITZ_READ_ONLY:
+            sim_dcrt = cost_est["blended_pref_rate"]
+            sim_spread = cost_est["est_spread_per_usd"]
+            sim_fee_krw = cost_est["est_fee_krw"]
             msg = (
                 f"🛡️ [FX 모의 시뮬레이션 - READ_ONLY 활성화됨]\n"
                 f"• 방향: {dir_text}\n"
-                f"• 환율: {applied_rate:,.4f} KRW/USD\n"
-                f"• 요청: 외화 ${amount_usd:,.2f} / 원화 {est_krw:,.0f}원\n"
+                f"• 환율: {applied_rate:,.4f} KRW/USD (CORE 플랜 우대 {sim_dcrt:.1f}%, 예상 스프레드 {sim_spread:.2f}원/$)\n"
+                f"• 요청: 외화 ${amount_usd:,.2f} / 원화 {est_krw:,.0f}원 (예상 환전비용 약 {sim_fee_krw:,.0f}원)\n"
+                f"• 당월 누적(반영 후): {int(cost_est['projected_monthly_krw']):,}원 / {int(tier_status['monthly_limit_krw']):,}원"
+                f"{tier_notice}\n"
                 f"• 사유: {note or '안전 테스트'}\n"
                 f"※ 실제 자금 이동은 수행되지 않았습니다."
             )
@@ -297,12 +468,13 @@ class MeritzForexManager:
                 applied_rate=applied_rate,
                 wncr_amt=est_krw,
                 frcr_amt=amount_usd if amount_usd > 0 else (wncr_amt_val / applied_rate),
-                fee=0.0,
-                spread=quote.get("spread", 0.0),
+                fee=sim_fee_krw,
+                spread=sim_spread,
                 tr_srno=0,
                 channel="SIMULATOR",
                 note=f"[SIMULATION] {note}"
             )
+            self._monthly_fx_cache.pop(symbol, None)
             return True
 
         # 3. 실거래 환전 API 호출
@@ -350,17 +522,22 @@ class MeritzForexManager:
                 wncr_amt=real_tr_amt,
                 frcr_amt=real_frcr_amt,
                 fee=float(res_data.get("fee", 0.0)),
-                spread=float(res_data.get("basc_spead", quote.get("spread", 0.0))),
+                spread=float(res_data.get("spead", res_data.get("basc_spead", quote.get("spread", 0.0)))),
                 tr_srno=tr_srno,
                 channel="120",
                 note=note
             )
+            # 당월 누적 캐시 무효화
+            self._monthly_fx_cache.pop(symbol, None)
+            new_used_krw = tier_status["monthly_used_krw"] + real_tr_amt
 
             success_msg = (
                 f"✅ <b>[메리츠 환전 체결 완료]</b>\n"
                 f"• 방향: <b>{dir_text}</b>\n"
-                f"• 적용환율: <b>{real_rate:,.4f}원</b>\n"
+                f"• 적용환율: <b>{real_rate:,.4f}원</b> (우대율 {quote.get('dcrt', cost_est['blended_pref_rate']):.0f}%)\n"
                 f"• 거래금액: 원화 {real_tr_amt:,.0f}원 ↔ 외화 ${real_frcr_amt:,.2f}\n"
+                f"• 당월 누적: {int(new_used_krw):,}원 / {int(tier_status['monthly_limit_krw']):,}원 (Super365 {tier_status['plan_name']})"
+                f"{tier_notice}\n"
                 f"• 거래번호: #{tr_srno}\n"
                 f"• 비고: {note or '정상 환전'}"
             )
@@ -375,17 +552,13 @@ class MeritzForexManager:
 
     def get_rates_summary(self, symbol: str = "USD") -> Dict[str, Any]:
         """
-        기준 환율, 매수 환율, 매도 환율 종합 실시간 조회
-        - stnd_rate: 고시 기준환율 (또는 전일 매매기준환율)
-        - buy_rate: 고객 외화 매수 적용환율 (KRW -> 외화, tltr_aply_byrt)
-        - sell_rate: 고객 외화 매도 적용환율 (외화 -> KRW, tltr_aply_slrt)
-        - deal_stnd_rate: 전일 매매기준환율
-        - spread, dcrt, exrt_stnd_time 등
+        기준 환율, 매수 환율, 매도 환율 및 Super365 CORE 월간 우대한도 종합 실시간 조회
         """
         symbol = symbol.upper()
         market_info = self.get_market_rate(symbol=symbol) or {}
         buy_quote = self.get_applied_rate(direction="BUY", symbol=symbol) or {}
         sell_quote = self.get_applied_rate(direction="SELL", symbol=symbol) or {}
+        monthly_tier = self.get_monthly_fx_tier_status(symbol=symbol)
 
         stnd_rate = market_info.get("stnd_exrt", 0.0) or market_info.get("effective_rate", 0.0)
         deal_stnd_rate = market_info.get("deal_stnd_exrt", 0.0)
@@ -402,8 +575,12 @@ class MeritzForexManager:
             sell_rate = market_info.get("tltr_byrt", stnd_rate)
 
         stnd_time = buy_quote.get("exrt_stnd_time") or sell_quote.get("exrt_stnd_time") or datetime.now().strftime("%Y%m%d%H%M%S")
-        dcrt = buy_quote.get("dcrt", 100.0)
-        spread = buy_quote.get("spread", 0.0)
+        base_spread = float(buy_quote.get("base_spread", 0.0) or settings.FX_BASE_SPREAD_KRW)
+        # API 응답 우대율이 있으면 그대로 사용, 없으면 CORE 플랜 당월 구간 우대율(99% / 90%) 적용
+        raw_dcrt = buy_quote.get("dcrt")
+        dcrt = float(raw_dcrt) if (raw_dcrt is not None and float(raw_dcrt) > 0) else monthly_tier["current_tier_rate"]
+        raw_spread = buy_quote.get("spread")
+        spread = float(raw_spread) if (raw_spread is not None and raw_dcrt is not None) else round(base_spread * (1.0 - dcrt / 100.0), 4)
 
         return {
             "crcd": symbol,
@@ -411,9 +588,11 @@ class MeritzForexManager:
             "deal_stnd_rate": deal_stnd_rate,  # 매매기준환율 (전일)
             "buy_rate": buy_rate,              # 매수환율 (외화 살 때)
             "sell_rate": sell_rate,            # 매도환율 (외화 팔 때)
-            "spread": spread,                  # 스프레드
+            "spread": spread,                  # 적용 스프레드
+            "base_spread": base_spread,        # 기본 스프레드
             "dcrt": dcrt,                      # 우대율 (%)
             "exrt_stnd_time": stnd_time,       # 기준시각
+            "monthly_tier": monthly_tier,      # Super365 CORE 월간 환전 한도 현황
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         }
 
@@ -632,6 +811,34 @@ class ForexDcaEngine:
     def save_state(self, state: dict) -> bool:
         return save_forex_strategy_state_db(self.STRATEGY_ID, state)
 
+    @staticmethod
+    def _is_opposite_fx_cooldown(target_direction: str, cooldown_minutes: int = 5) -> Tuple[bool, str]:
+        """
+        메리츠증권 환전 정책 방어: 환전 후 5분 이내 반대 방향 환전 제한 준수.
+        최근 DB 환전 이력(실거래 기준)에서 반대 방향 거래가 cooldown_minutes 이내이면 True 반환.
+        """
+        target_clcd = "1" if target_direction.upper() == "BUY" else "2"
+        opposite_clcd = "2" if target_clcd == "1" else "1"
+        try:
+            recent = get_forex_history_db(limit=5)
+            now_dt = datetime.now()
+            for row in recent:
+                if row.get("channel") == "SIMULATOR":
+                    continue
+                if str(row.get("mnec_clcd", "")) != opposite_clcd:
+                    continue
+                t_date = str(row.get("trade_date") or "").replace("-", "")
+                t_time = str(row.get("trade_time") or "").replace(":", "").zfill(6)[:6]
+                if len(t_date) == 8 and len(t_time) == 6:
+                    prev_dt = datetime.strptime(t_date + t_time, "%Y%m%d%H%M%S")
+                    elapsed = (now_dt - prev_dt).total_seconds()
+                    if 0 <= elapsed < cooldown_minutes * 60:
+                        remain = int(cooldown_minutes * 60 - elapsed)
+                        return True, f"반대 방향 환전 5분 제한 쿨다운 대기 ({remain}초 남음)"
+        except Exception as e:
+            logger.debug(f"[Forex DCA] 쿨다운 체크 스킵: {e}")
+        return False, ""
+
     def evaluate_tick(self, check_time: bool = True) -> dict:
         """
         스케줄러 주기 작업에서 호출하는 외환 DCA 조건 평가 및 자동 매매 트리거
@@ -673,6 +880,10 @@ class ForexDcaEngine:
         # A. 매도 (익절) 조건 평가 (보유 외화가 있는 경우)
         # -------------------------------------------------------------
         if tot_fiat > 0 and avg_buy_rate > 0:
+            is_cool, cool_reason = self._is_opposite_fx_cooldown("SELL")
+            if is_cool:
+                logger.info(f"⏳ [Forex DCA] 매도 보류: {cool_reason}")
+                return {"action": "NONE", "reason": f"COOLDOWN ({cool_reason})", "state": state}
             profit_pct = ((cur_rate - avg_buy_rate) / avg_buy_rate) * 100.0
 
             # 1) 3분할 매도 (1%, 2%, 3% 상승 시 각각 약 33% 매도)
@@ -764,6 +975,24 @@ class ForexDcaEngine:
                         buy_reason = f"직전 체결가({last_buy_rate:,.2f}원) 대비 {drop_from_last:.2f}% 하락 (기준: -{drop_step_pct}%)"
 
             if trigger_buy:
+                is_cool, cool_reason = self._is_opposite_fx_cooldown("BUY")
+                if is_cool:
+                    logger.info(f"⏳ [Forex DCA] 매수 보류: {cool_reason}")
+                    return {"action": "NONE", "reason": f"COOLDOWN ({cool_reason})", "state": state}
+
+                # Super365 CORE 플랜 월 500만원(99% 우대) 한도 초과 시 신규 분할매수 자동 일시정지 가드
+                if bool(state.get("pause_on_pref_limit", True)):
+                    tier_status = self.mgr.get_monthly_fx_tier_status(symbol=currency)
+                    est_buy_krw = buy_unit * cur_rate
+                    if tier_status["monthly_used_krw"] + est_buy_krw > tier_status["monthly_limit_krw"]:
+                        reason = (
+                            f"CORE_PREF_LIMIT_EXCEEDED "
+                            f"(당월 누적 {int(tier_status['monthly_used_krw']):,}원 + 이번 매수 약 {int(est_buy_krw):,}원 > "
+                            f"99% 우대한도 {int(tier_status['monthly_limit_krw']):,}원)"
+                        )
+                        logger.info(f"⏸️ [Forex DCA] 매수 보류: {reason}")
+                        return {"action": "NONE", "reason": reason, "state": state}
+
                 note = f"[Forex DCA {cur_round+1}회차 분할매수] {buy_reason}"
                 ok = self.mgr.execute_exchange("BUY", amount_usd=buy_unit, note=note)
                 if ok:

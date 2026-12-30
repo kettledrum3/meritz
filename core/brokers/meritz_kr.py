@@ -1,5 +1,6 @@
 import sys
 import logging
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Tuple, List, Literal, Optional
 
@@ -11,7 +12,7 @@ if str(OPEN_API_DIR) not in sys.path:
     sys.path.insert(0, str(OPEN_API_DIR))
 
 try:
-    from meritz import client, load_catalog, MeritzError  # type: ignore
+    from meritz import client, load_catalog, MeritzError, paginate  # type: ignore
     from meritz.core import safety  # type: ignore
 except ImportError:
 
@@ -19,6 +20,7 @@ except ImportError:
     client = None
     load_catalog = None
     MeritzError = Exception
+    paginate = None
     safety = None
 
 from core.brokers.base import Broker
@@ -129,12 +131,51 @@ class MeritzKrBroker(Broker):
             logger.error(f"[Meritz KR] 5일 평균가 조회 실패 ({symbol}): {e}")
         return 0.0
 
+    def _paginate(self, key: str, params: dict, max_pages: int = 20) -> list:
+        """연속조회(paginate) 지원 API 공통 헬퍼 (계좌 6건 + 2026-11-26 시세 30건)"""
+        if is_meritz_maintenance_time() and key in ("holdings", "orders_history"):
+            logger.warning(f"⚠️ [Meritz KR] 일일 전산 점검 시간 (23:50 ~ 00:20) 중이므로 [{key}] 연속조회를 건너뜁니다.")
+            return []
+        api_spec = self.cat.get(key)
+        if not api_spec:
+            raise ValueError(f"카탈로그에서 API 키를 찾을 수 없습니다: {key}")
+        if paginate is not None:
+            res = paginate(self.client, api_spec, params, max_pages=max_pages)
+            return res.get("rows") or []
+        data = self._call(key, params)
+        return data if isinstance(data, list) else ([data] if data else [])
+
+    @staticmethod
+    def _map_order_codes(price_type: str) -> Tuple[str, str]:
+        """CAVR/Kiwoom price_type 코드를 메리츠 국내 (oder_cls_code, oder_cond_cls_code)로 변환"""
+        pt = str(price_type or "00").strip().upper()
+        mapping = {
+            "00": ("01", "0"), "0": ("01", "0"), "01": ("01", "0"), "LIMIT": ("01", "0"),
+            "03": ("05", "0"), "3": ("05", "0"), "05": ("05", "0"), "MARKET": ("05", "0"),
+            "5": ("06", "0"), "06": ("06", "0"),
+            "6": ("12", "0"), "12": ("12", "0"),
+            "7": ("13", "0"), "13": ("05", "3"),
+            "61": ("61", "0"),
+            "71": ("71", "0"), "81": ("71", "0"),
+            "10": ("01", "3"),
+            "16": ("12", "3"),
+            "20": ("01", "4"),
+            "23": ("05", "4"),
+            "26": ("12", "4"),
+            "28": ("83", "0"), "83": ("83", "0"),
+            "29": ("84", "0"), "84": ("84", "0"),
+            "30": ("84", "3"),
+            "31": ("84", "4"),
+        }
+        return mapping.get(pt, ("01", "0"))
+
     def get_account_equity(self, symbol: str) -> Tuple[float, float, float]:
-        """(보유수량, 평균매입가, 평가금액) 반환"""
+        """(보유수량, 평균매입가, 평가금액) 반환 (30종목 초과 시 연속조회 자동 처리)"""
         try:
-            holdings = self._call("holdings", {})
-            rows = holdings if isinstance(holdings, list) else [holdings]
+            rows = self._paginate("holdings", {}, max_pages=10)
             for row in rows:
+                if not isinstance(row, dict):
+                    continue
                 row_code = row.get("iscd", "") or row.get("pdno", "")
                 if symbol in row_code:
                     shares = float(row.get("hld_qty", 0.0) or row.get("cblc_qty", 0.0))
@@ -174,42 +215,51 @@ class MeritzKrBroker(Broker):
         stop_price: Optional[float] = None
     ) -> bool:
         """
-        주문 전송
-        - 메리츠 주문 종목코드는 'A' + 6자리 (예: 'A005930')
-        - oder_cls_code: 01 (지정가), 05 (시장가)
+        주문 전송 (메리츠 공식 명세 준수)
+        - iscd: 'A' + 6자리 (예: 'A005930')
+        - oder_unpr, odqt, orgl_oder_no: 정수(number) 타입
+        - oder_cls_code: '01'(지정가), '05'(시장가), '06'(조건부), '12'(최유리), '13'(최우선), '61'(장전), '71'(장후), '83'(스톱지정가), '84'(중간가)
+        - oder_cond_cls_code: '0'(일반), '3'(IOC), '4'(FOK)
         """
         order_symbol = f"A{symbol}" if not symbol.startswith("A") else symbol
         key = "orders_buy" if order_type == "BUY" else "orders_sell"
-        oder_cls_code = "05" if price_type in ("03", "MARKET") else "01"
+        oder_cls_code, oder_cond_cls_code = self._map_order_codes(price_type)
+
+        # 시장가/최유리/최우선/시간외 종가 등 단가 미지정 유형은 0 입력
+        zero_price_codes = {"05", "12", "13", "61", "71"}
+        order_unpr = 0 if oder_cls_code in zero_price_codes else int(round(price))
 
         body = {
             "iscd": order_symbol,
-            "odqt": str(int(qty)),
-            "oder_unpr": str(int(price)) if oder_cls_code == "01" else "0",
+            "odqt": int(qty),
+            "oder_unpr": order_unpr,
             "oder_cls_code": oder_cls_code,
-            "oder_cond_cls_code": "0",  # 일반
-            "orgl_oder_no": "0",
+            "oder_cond_cls_code": oder_cond_cls_code,
+            "orgl_oder_no": 0,
             "whol_rctf_cncl_yn": "N",
             "warn_cnfr_yn": "N",
             "exch_kind_code": "01"       # KRX
         }
+        if oder_cls_code == "83" and stop_price is not None and stop_price > 0:
+            body["aspr_cond_prc"] = int(round(stop_price))
 
         api_spec = self.cat.get(key)
         try:
             # 안전장치 미리보기 및 토큰 발급
-            pv = safety.preview(api_spec, body, settings.MERITZ_BASE_URL, settings.MERITZ_APP_KEY)
+            body_to_verify = api_spec.body_params(body) if hasattr(api_spec, "body_params") else body
+            pv = safety.preview(api_spec, body_to_verify, settings.MERITZ_BASE_URL, settings.MERITZ_APP_KEY)
             confirm_token = pv.get("confirm_token")
 
             # 실제 주문 호출
             res = self.client.call(api_spec, {**body, "confirm_token": confirm_token})
             if res.get("ok"):
-                logger.info(f"✅ [Meritz {order_type} 주문 성공] {symbol} {qty}주 @ {price}원")
+                logger.info(f"✅ [Meritz KR {order_type} 주문 성공] {symbol} {int(qty)}주 @ {order_unpr:,}원 (cls={oder_cls_code}, cond={oder_cond_cls_code})")
                 return True
             else:
-                logger.error(f"❌ [Meritz 주문 실패] {res.get('error')}: {res.get('message')}")
+                logger.error(f"❌ [Meritz KR 주문 실패] {res.get('error')}: {res.get('message')}")
                 return False
         except Exception as e:
-            logger.error(f"❌ [Meritz 주문 예외 발생]: {e}")
+            logger.error(f"❌ [Meritz KR 주문 예외 발생]: {e}")
             return False
 
     @property
@@ -236,15 +286,29 @@ class MeritzKrBroker(Broker):
         return {"rate": 1.0, "diff": 0.0, "pct": 0.0, "source": "KRW"}
 
     def fetch_daily_chart(self, symbol: str, days: int = 300) -> List[dict]:
-        """국내 주식 일봉 시세 조회"""
+        """국내 주식 일봉 시세 조회 (2026-11-26 FID 시세 연속조회 paginate 지원)"""
         try:
-            res = self._call("market_candles_days", {"mrkt_div_code": "J", "iscd": symbol})
-            rows = res if isinstance(res, list) else [res]
+            # market_candles_days는 from~to 최대 1년(365일) 기간 조회 및 tr_cont 연속조회 지원
+            end_dt = datetime.now()
+            lookback_days = min(int(days * 1.6) + 30, 364)
+            start_dt = end_dt - timedelta(days=lookback_days)
+            params = {
+                "mrkt_div_code": "J",
+                "iscd": symbol,
+                "mod_stpr_cls_code": "0",
+                "from": start_dt.strftime("%Y%m%d"),
+                "to": end_dt.strftime("%Y%m%d"),
+            }
+            rows = self._paginate("market_candles_days", params, max_pages=15)
+            seen_dates = set()
             chart = []
-            for row in rows[:days]:
-                d = row.get("stck_bsop_date") or row.get("date")
-                if not d:
+            for row in rows:
+                if not isinstance(row, dict):
                     continue
+                d = row.get("stck_bsop_date") or row.get("date")
+                if not d or d in seen_dates:
+                    continue
+                seen_dates.add(d)
                 chart.append({
                     "Date": d,
                     "Open": float(row.get("stck_oprc", 0.0)),
@@ -253,16 +317,85 @@ class MeritzKrBroker(Broker):
                     "Close": float(row.get("stck_clpr", 0.0)),
                     "Volume": float(row.get("acml_vol", 0.0))
                 })
+                if len(chart) >= days:
+                    break
             return chart
         except Exception as e:
             logger.error(f"[Meritz KR] 일봉 조회 실패 ({symbol}): {e}")
             return []
 
     def fetch_open_orders(self, symbol: str) -> List[dict]:
-        """미체결 내역 조회 (추후 카탈로그 키 매핑)"""
-        return []
+        """국내 당일 미체결 주문 내역 조회 (orders_history 연속조회)"""
+        try:
+            today_str = datetime.now().strftime("%Y%m%d")
+            rows = self._paginate("orders_history", {
+                "oder_date": today_str,
+                "deal_cls_code": "0",
+                "cntg_cls_code": "2",  # 미체결(남은 수량 있는 주문)
+                "iscd": symbol,
+            }, max_pages=10)
+            result = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                ncnt = float(row.get("ncnt_qty") or 0.0)
+                if ncnt <= 0:
+                    continue
+                result.append({
+                    "odno": str(row.get("oder_no") or ""),
+                    "ord_unpr": float(row.get("oder_unpr") or 0.0),
+                    "nccs_qty": ncnt,
+                    "ord_qty": float(row.get("odqt") or 0.0),
+                    "sll_buy_dvsn_cd": "01" if str(row.get("deal_cls_code")) == "1" else "02",
+                    "ord_dt": today_str,
+                    "ord_tmd": str(row.get("oder_pros_sta_time") or "")[:6],
+                    "ord_dvsn": str(row.get("oder_cls_code") or "01"),
+                })
+            return result
+        except Exception as e:
+            logger.warning(f"[Meritz KR] 미체결 내역 조회 실패 ({symbol}): {e}")
+            return []
 
     def fetch_execution_history(self, symbol: str, start_date: str, end_date: str) -> List[dict]:
-        """체결 내역 조회 (추후 카탈로그 키 매핑)"""
-        return []
+        """국내 체결 내역 조회 (orders_history 영업일별 연속조회, 최대 31일)"""
+        try:
+            s_dt = datetime.strptime(start_date.replace("-", "")[:8], "%Y%m%d")
+            e_dt = datetime.strptime(end_date.replace("-", "")[:8], "%Y%m%d")
+            if (e_dt - s_dt).days > 31:
+                s_dt = e_dt - timedelta(days=31)
+            result = []
+            cur = s_dt
+            while cur <= e_dt:
+                if cur.weekday() < 5:
+                    d_str = cur.strftime("%Y%m%d")
+                    try:
+                        rows = self._paginate("orders_history", {
+                            "oder_date": d_str,
+                            "deal_cls_code": "0",
+                            "cntg_cls_code": "1",  # 체결 수량이 있는 주문
+                            "iscd": symbol,
+                        }, max_pages=10)
+                        for row in rows:
+                            if not isinstance(row, dict):
+                                continue
+                            qty = float(row.get("total_cntg_qty") or 0.0)
+                            if qty <= 0:
+                                continue
+                            prc = float(row.get("cntg_unpr") or row.get("oder_unpr") or 0.0)
+                            result.append({
+                                "odno": str(row.get("oder_no") or ""),
+                                "date": d_str,
+                                "time": str(row.get("oder_pros_sta_time") or "000000")[:6],
+                                "side": "SELL" if str(row.get("deal_cls_code")) == "1" else "BUY",
+                                "price": prc,
+                                "qty": qty,
+                                "total_amount": prc * qty,
+                            })
+                    except Exception as inner_e:
+                        logger.debug(f"[Meritz KR] {d_str} 체결 조회 스킵: {inner_e}")
+                cur += timedelta(days=1)
+            return result
+        except Exception as e:
+            logger.warning(f"[Meritz KR] 체결 내역 조회 실패 ({symbol}): {e}")
+            return []
 

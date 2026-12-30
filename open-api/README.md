@@ -1,7 +1,5 @@
 # 메리츠증권 Open API — Python 예제
 
-> 현재 베타 서비스 기간입니다.
-
 [개발자 포털](https://openapi.imeritz.com) · [API 신청](https://openapi.imeritz.com/api-apply) · [API 문서](https://openapi.imeritz.com/apiservice) · [문의](https://openapi.imeritz.com/qna)
 
 [![test](https://github.com/meritz-securities/open-api/actions/workflows/test.yml/badge.svg)](https://github.com/meritz-securities/open-api/actions/workflows/test.yml) [![python](https://img.shields.io/badge/python-3.11%2B-3776AB)](https://www.python.org/downloads/) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -9,6 +7,9 @@
 메리츠증권 Open API를 파이썬에서 호출하는 예제 모음입니다. 인증·시세·계좌·주문·실시간을
 파일 하나에 주제 하나씩 담았습니다. 라이브러리가 아니라 예제이므로, 필요한 부분을 복사해
 프로젝트에 맞게 고쳐 쓰시면 됩니다.
+
+전략을 과거 시세로 가상 체결해 보는 로컬 백테스트 도구 **Strategy Studio** 를 [`strategy-studio/`](strategy-studio/) 폴더에
+**베타** 로 함께 두었습니다. 아래 [Strategy Studio](#strategy-studio--전략-백테스트-베타) 절을 보십시오.
 
 API 목록과 파라미터·응답 필드의 정본은 [개발자 포털](https://openapi.imeritz.com)입니다.
 이 저장소가 다루는 것은 호출하는 방법과 그 코드입니다.
@@ -25,11 +26,14 @@ git clone https://github.com/meritz-securities/open-api.git
 cd open-api
 pip install -e .
 
-export MERITZ_APP_KEY=발급받은_앱키
+export MERITZ_APP_KEY=발급받은_앱키        # Mac · Linux
 export MERITZ_APP_SECRET=발급받은_시크릿
 
 python examples/02_market.py 005930
 ```
+
+Windows 는 앱키를 넣는 두 줄만 다릅니다. PowerShell 은 `$env:MERITZ_APP_KEY="발급받은_앱키"`,
+명령 프롬프트(cmd)는 `set MERITZ_APP_KEY=발급받은_앱키` 입니다. 시크릿도 같은 식입니다.
 
 ```
 삼성전자  273000원  전일대비 5000 (1.87%)
@@ -37,7 +41,8 @@ python examples/02_market.py 005930
   일봉 40건
 ```
 
-`.env.example`을 `.env`로 복사해 쓰셔도 됩니다.
+환경변수 대신 `.env.example`을 `.env`로 복사해 앱키·시크릿을 적어 두셔도 됩니다.
+새 터미널마다 다시 넣지 않아도 되고, 운영체제와 상관없이 같은 방법입니다.
 
 ## 코드로 쓰실 때
 
@@ -51,6 +56,8 @@ res = c.call(cat.get("market_prices"), {"mrkt_div_code": "J", "iscd": "005930"})
 응답은 `res["ok"]`로 먼저 가르고, 자료는 `res["body"]["data"]`에서 꺼내십시오.
 자료가 있는지는 `rsp_cd`가 아니라 `data`가 비었는지로 판정합니다.
 응답 판정 규칙 전체는 [`llms.txt`](llms.txt)에, 오류 코드표는 [`docs/errors.md`](docs/errors.md)에 있습니다.
+신청·인증·호출 한도·WebSocket 세션·해외주식 주문 시간대처럼 자주 묻는 질문은 [`docs/faq.md`](docs/faq.md)에 모았습니다.
+AI 어시스턴트에게 메리츠 Open API를 물을 때 `docs/faq.md`와 `docs/errors.md` 링크를 함께 주시면 더 정확한 답을 받으실 수 있습니다.
 
 ## 예제
 
@@ -80,11 +87,29 @@ res = c.call(cat.get("market_prices"), {"mrkt_div_code": "J", "iscd": "005930"})
 각 디렉터리의 README에 계산 방법과 한계를 적어 두었습니다. 산출값을 주문에
 연결하기 전에 데이터·종목·수량·가격을 직접 검토하십시오.
 
+## Strategy Studio — 전략 백테스트 (베타)
+
+[`strategy-studio/`](strategy-studio/) 는 메리츠증권 Open API 시세(국내·미국 일봉)나 CSV 로 전략을 가상 체결해 보는
+로컬 도구입니다. 예제 전략 35종, 비주얼 빌더, 성과·위험 진단, HTML·CSV 내보내기, MCP 백테스트 도구가 들어 있습니다.
+**베타(0.5.0b2)** 이며 소스 코드와 서명·공증하지 않은 베타 실행 파일(macOS `.dmg`·Windows `.zip`, [릴리스](https://github.com/meritz-securities/open-api/releases)의 `studio-v*`)로 제공합니다. 처음 열 때 OS 보안 경고를 한 번 허용해야 하고, 기능·저장 형식이 바뀔 수 있습니다.
+
+```bash
+cd strategy-studio
+uv sync
+cd studio && npm ci && npm run build && cd ..
+uv run python platform_entry.py        # 기본 브라우저에서 열립니다
+```
+
+Python 3.11 이상, [uv](https://docs.astral.sh/uv/), Node.js 20.19 이상(20.x) 또는 22.12 이상이 필요합니다. 자세한 안내와 베타 범위는
+[`strategy-studio/README.md`](strategy-studio/README.md) 와 [베타 범위와 알려진 제한](strategy-studio/docs/customer-readiness.md)에,
+이용 조건은 [`strategy-studio/DISCLAIMER.md`](strategy-studio/DISCLAIMER.md)에 있습니다. 백테스트 결과는 과거 자료에 대한 사후 계산이며
+투자권유나 수익 예측이 아닙니다. 의견은 [베타 의견 이슈 양식](https://github.com/meritz-securities/open-api/issues/new?template=strategy-studio-beta.yml)으로 받습니다.
+
 ## 기계가 읽는 명세
 
 | 파일 | 내용 |
 |---|---|
-| [`openapi.json`](openapi.json) | REST 73건 — OpenAPI 3.1 |
+| [`openapi.json`](openapi.json) | REST 109건 — OpenAPI 3.1 |
 | [`asyncapi.json`](asyncapi.json) | 실시간 14건 — AsyncAPI 3.0 |
 | [`CATALOG.md`](CATALOG.md) | 카탈로그 파일이 무엇이고 어떻게 갱신하는지 |
 
@@ -111,6 +136,7 @@ res = c.call(cat.get("market_prices"), {"mrkt_div_code": "J", "iscd": "005930"})
 | 하고 싶으신 일 | 여기로 |
 |---|---|
 | 파이썬으로 직접 호출해 보기 | **이 저장소** |
+| 전략을 과거 시세로 백테스트하기 (베타) | **이 저장소** — [`strategy-studio/`](strategy-studio/) |
 | 터미널에서 조회·주문하기 | [open-api-studio](https://github.com/meritz-securities/open-api-studio) — `meritz` CLI |
 | AI 클라이언트에 붙이기 | [open-api-mcp](https://github.com/meritz-securities/open-api-mcp) — MCP 서버 |
 | 호출 코드를 받아 쓰기 | [open-api-codegen-mcp](https://github.com/meritz-securities/open-api-codegen-mcp) — MCP 서버 |
@@ -121,6 +147,8 @@ res = c.call(cat.get("market_prices"), {"mrkt_div_code": "J", "iscd": "005930"})
 pip install -e ".[dev]"
 pytest tests/ -q
 ```
+
+`strategy-studio/` 는 자체 `pyproject.toml`·가상환경을 가진 별도 프로젝트입니다. 그 폴더에서 `uv sync` 후 `uv run pytest -q` 로 테스트합니다.
 
 ## 사용 전 확인해 주세요
 
